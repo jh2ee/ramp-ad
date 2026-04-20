@@ -1,0 +1,37 @@
+# Checkpoints & experiment results
+result/
+outputs_stage2/
+*.pt
+*.pth
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+dist/
+build/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+runs_*/
+logs/
+
+# Data (large files, external)
+data_split/
+*.nii
+*.nii.gz
+
+# Claude Code
+CLAUDE.md
