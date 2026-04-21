@@ -17,11 +17,17 @@ class LatentMAE(nn.Module):
         self,
         dim: int = 768,
         depth: int = 4,
+        enc_depth: int = None,
+        dec_depth: int = None,
         heads: int = 8,
         mlp_ratio: float = 4.0,
         num_modalities: int = 3,
     ):
         super().__init__()
+
+        # enc_depth / dec_depth 미지정 시 depth로 fallback (하위 호환)
+        enc_depth = enc_depth if enc_depth is not None else depth
+        dec_depth = dec_depth if dec_depth is not None else depth
 
         enc_layer = nn.TransformerEncoderLayer(
             d_model=dim, nhead=heads,
@@ -29,7 +35,7 @@ class LatentMAE(nn.Module):
             batch_first=True,
             activation="gelu",
         )
-        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=depth)
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=enc_depth)
 
         dec_layer = nn.TransformerEncoderLayer(
             d_model=dim, nhead=heads,
@@ -37,7 +43,7 @@ class LatentMAE(nn.Module):
             batch_first=True,
             activation="gelu",
         )
-        self.decoder = nn.TransformerEncoder(dec_layer, num_layers=depth)
+        self.decoder = nn.TransformerEncoder(dec_layer, num_layers=dec_depth)
 
         # 모달리티 임베딩 (0:t1, 1:pet, 2:snp)
         self.num_modalities = num_modalities

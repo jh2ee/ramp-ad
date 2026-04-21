@@ -71,7 +71,12 @@ def parse_args():
     p.add_argument("--proj-dim", type=int, default=256)
     p.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (ViT hidden size)")
-    p.add_argument("--mae-depth", type=int, default=4, help="LatentMAE encoder/decoder depth")
+    p.add_argument("--mae-depth", type=int, default=4,
+                   help="[deprecated → --mae-enc-depth/--mae-dec-depth] 미지정 시 fallback")
+    p.add_argument("--mae-enc-depth", type=int, default=None,
+                   help="LatentMAE encoder depth. 미지정 시 --mae-depth 사용")
+    p.add_argument("--mae-dec-depth", type=int, default=None,
+                   help="LatentMAE decoder depth. 미지정 시 --mae-depth 사용")
     p.add_argument("--mae-heads", type=int, default=8, help="LatentMAE attention heads")
 
     # latent-MAE 마스킹 / synth missing
@@ -421,7 +426,10 @@ def main():
         )
 
     latent_mae = None if args.no_recon else LatentMAE(
-        dim=args.embed_dim, depth=args.mae_depth, heads=args.mae_heads,
+        dim=args.embed_dim,
+        enc_depth=args.mae_enc_depth or args.mae_depth,
+        dec_depth=args.mae_dec_depth or args.mae_depth,
+        heads=args.mae_heads,
     )
     if args.no_recon:
         logger.info("--no-recon 모드: LatentMAE 생성 생략, contrastive loss만 사용")

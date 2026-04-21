@@ -364,7 +364,12 @@ def parse_args():
     g.add_argument("--proj-dim", type=int, default=256)
     g.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (ViT hidden size)")
-    g.add_argument("--mae-depth", type=int, default=4, help="LatentMAE encoder/decoder depth")
+    g.add_argument("--mae-depth", type=int, default=4,
+                   help="[deprecated → --mae-enc-depth/--mae-dec-depth] 미지정 시 fallback")
+    g.add_argument("--mae-enc-depth", type=int, default=None,
+                   help="LatentMAE encoder depth. 미지정 시 --mae-depth 사용")
+    g.add_argument("--mae-dec-depth", type=int, default=None,
+                   help="LatentMAE decoder depth. 미지정 시 --mae-depth 사용")
     g.add_argument("--mae-heads", type=int, default=8, help="LatentMAE attention heads")
 
     # latent-MAE / masking
@@ -721,7 +726,10 @@ def main():
         )
 
     latent_mae = None if args.no_recon else LatentMAE(
-        dim=args.embed_dim, depth=args.mae_depth, heads=args.mae_heads,
+        dim=args.embed_dim,
+        enc_depth=args.mae_enc_depth or args.mae_depth,
+        dec_depth=args.mae_dec_depth or args.mae_depth,
+        heads=args.mae_heads,
     )
     if args.no_recon:
         logger.info("--no-recon 모드: LatentMAE 없이 contrastive + classification만 사용")

@@ -383,7 +383,11 @@ def parse_args():
     g.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (Stage2와 동일하게)")
     g.add_argument("--mae-depth", type=int, default=4,
-                   help="LatentMAE encoder/decoder depth (Stage2와 동일하게)")
+                   help="[deprecated → --mae-enc-depth/--mae-dec-depth] 미지정 시 fallback")
+    g.add_argument("--mae-enc-depth", type=int, default=None,
+                   help="LatentMAE encoder depth (Stage2와 동일하게). 미지정 시 --mae-depth")
+    g.add_argument("--mae-dec-depth", type=int, default=None,
+                   help="LatentMAE decoder depth (Stage2와 동일하게). 미지정 시 --mae-depth")
     g.add_argument("--mae-heads", type=int, default=8,
                    help="LatentMAE attention heads (Stage2와 동일하게)")
 
@@ -609,7 +613,12 @@ def build_stage2_model(args, num_genes, device):
             )
 
     # --- Latent MAE ---
-    latent_mae = LatentMAE(dim=args.embed_dim, depth=args.mae_depth, heads=args.mae_heads)
+    latent_mae = LatentMAE(
+        dim=args.embed_dim,
+        enc_depth=args.mae_enc_depth or args.mae_depth,
+        dec_depth=args.mae_dec_depth or args.mae_depth,
+        heads=args.mae_heads,
+    )
 
     # --- MultiModalStage2Model 조립 ---
     stage2 = MultiModalStage2Model(
