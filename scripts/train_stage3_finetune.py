@@ -29,6 +29,7 @@ import json
 import os
 import argparse
 import contextlib
+from sklearn.metrics import roc_curve
 import numpy as np
 import torch
 import torch.nn as nn
