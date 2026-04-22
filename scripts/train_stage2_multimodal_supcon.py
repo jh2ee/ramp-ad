@@ -59,6 +59,7 @@ from adclip.models.encoders import (
     ImageEncoderViT3D,
     ImageEncoderDistanceLoss3D,
     ImageEncoderBioMedCLIP2D,
+    ImageEncoderDINOv2_2D,
     TextEncoderDNABERTLSTM,
 )
 from adclip.models.latent_mae import LatentMAE
@@ -440,16 +441,18 @@ def parse_args():
     g.add_argument("--t1-ckpt", type=str, default=None)
     g.add_argument("--pet-ckpt", type=str, default=None)
     g.add_argument("--t1-encoder", type=str, default="distanceloss3d",
-                   choices=["vit3d", "distanceloss3d", "biomedclip2d"])
+                   choices=["vit3d", "distanceloss3d", "biomedclip2d", "dinov2_2d"])
     g.add_argument("--t1-patch-size", "--t1-encoder-patch-size", dest="t1_patch_size",
                    type=int, nargs=3, default=[14, 14, 14])
     g.add_argument("--t1-apply-transform", action="store_true")
     g.add_argument("--t1-ckpt-which", type=str, default="auto", choices=["auto", "model_T", "model_S"])
-    g.add_argument("--pet-encoder", type=str, default="biomedclip2d", choices=["vit3d", "biomedclip2d"])
+    g.add_argument("--pet-encoder", type=str, default="biomedclip2d", choices=["vit3d", "biomedclip2d", "dinov2_2d"])
     g.add_argument("--pet-patch-size", type=int, nargs=3, default=[16, 16, 16])
     g.add_argument("--pet-apply-transform", action="store_true")
     g.add_argument("--biomedclip-model-name", type=str,
                    default="hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224")
+    g.add_argument("--dinov2-model-name", type=str, default="facebook/dinov2-base",
+                   help="DINOv2 HuggingFace model name (dinov2_2d encoder 사용 시)")
 
     # SNP
     g.add_argument("--snp-max-gene-len", type=int, default=128)
@@ -673,12 +676,22 @@ def main():
             img_size=args.t1_img_size, model_name=args.biomedclip_model_name,
             ckpt_path=args.t1_ckpt, in_chans=1,
         )
+    elif args.t1_encoder == "dinov2_2d":
+        t1_enc = ImageEncoderDINOv2_2D(
+            img_size=args.t1_img_size, model_name=args.dinov2_model_name,
+            ckpt_path=args.t1_ckpt, in_chans=1,
+        )
     else:
         t1_enc = ImageEncoderViT3D(img_size=args.t1_img_size, patch_size=args.t1_patch_size)
 
     if args.pet_encoder == "biomedclip2d":
         pet_enc = ImageEncoderBioMedCLIP2D(
             img_size=args.pet_img_size, model_name=args.biomedclip_model_name,
+            ckpt_path=args.pet_ckpt, in_chans=1,
+        )
+    elif args.pet_encoder == "dinov2_2d":
+        pet_enc = ImageEncoderDINOv2_2D(
+            img_size=args.pet_img_size, model_name=args.dinov2_model_name,
             ckpt_path=args.pet_ckpt, in_chans=1,
         )
     else:
@@ -701,9 +714,9 @@ def main():
     )
 
     # pretrained 로드
-    if args.t1_encoder not in ("distanceloss3d", "biomedclip2d"):
+    if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
         load_pretrained(t1_enc, args.t1_ckpt, strict=False, key=None)
-    if args.pet_encoder != "biomedclip2d":
+    if args.pet_encoder not in ("biomedclip2d", "dinov2_2d"):
         load_pretrained(pet_enc, args.pet_ckpt, strict=False, key=None)
 
     if args.grad_ckp:

@@ -478,6 +478,7 @@ class Stage2Trainer(BaseTrainer):
           valid_t1  : (N,) bool ndarray
           valid_pet : (N,) bool ndarray
           ptids     : list[str]
+          labels    : (N,) int ndarray
         """
         D = 768
 
@@ -485,6 +486,7 @@ class Stage2Trainer(BaseTrainer):
         all_pet: Dict[int, List[torch.Tensor]] = {L: [] for L in self.hook_layers}
         all_valid_t1, all_valid_pet = [], []
         all_ptids: List[str] = []
+        all_labels: List[torch.Tensor] = []
         collected = 0
 
         model.eval()
@@ -519,6 +521,7 @@ class Stage2Trainer(BaseTrainer):
                     all_pet[L].append(feats[f"pet_L{L}"].cpu())
                 all_valid_t1.append((~batch["missing_t1"]).cpu())
                 all_valid_pet.append((~batch["missing_pet"]).cpu())
+                all_labels.append(batch["label"].cpu())
                 all_ptids.extend(batch.get("ptid", [""] * B))
                 collected += B
 
@@ -535,6 +538,7 @@ class Stage2Trainer(BaseTrainer):
             pet_feats = {L: torch.cat(all_pet[L], dim=0)[:n_samples] for L in self.hook_layers},
             valid_t1  = torch.cat(all_valid_t1,  dim=0)[:n_samples].numpy().astype(bool),
             valid_pet = torch.cat(all_valid_pet, dim=0)[:n_samples].numpy().astype(bool),
+            labels    = torch.cat(all_labels, dim=0)[:n_samples].numpy(),
             ptids     = all_ptids[:n_samples],
         )
 
@@ -573,6 +577,7 @@ class Stage2Trainer(BaseTrainer):
         pet_feats = data["pet_feats"]  # {L: (N,D)}
         valid_t1  = data["valid_t1"]
         valid_pet = data["valid_pet"]
+        labels    = data.get("labels", None)
         ptids     = data["ptids"]
         last_L    = self.hook_layers[-1]
 
@@ -603,7 +608,7 @@ class Stage2Trainer(BaseTrainer):
         # ── 2. t-SNE: 각 hook layer 가로 배열 ─────────────────────────
         self._vis_tsne_modality(
             t1_feats, pet_feats, valid_t1, valid_pet, ptids,
-            epoch, vis_dir
+            epoch, vis_dir, labels=labels,
         )
 
         # ── 3. Feature norm ────────────────────────────────────────────
@@ -710,17 +715,18 @@ class Stage2Trainer(BaseTrainer):
         ptids: List[str],
         epoch: int,
         vis_dir: str,
+        labels: "np.ndarray | None" = None,
         max_lines: int = 40,
     ):
         """
         각 hook layer의 t-SNE를 한 이미지에 가로로 배열.
-        - 색상: 파랑(●)=T1, 빨강(▲)=PET  ← SSL 목적 반영 (label 아님)
-        - 회색 선: 같은 subject의 T1-PET 쌍 연결
-        - 선이 짧아질수록 해당 layer의 T1-PET alignment가 좋아진 것
 
-        inter-layer 비교:
-          얕은 layer(L6): 아직 분리된 경향
-          깊은 layer(L12): contrastive weight가 높아 더 강하게 정렬되어야 함
+        labels가 주어지고 2개 이상 class가 존재하면:
+          색상 = class (AD=빨강, CN=파랑),  마커 = modality (T1=●, PET=▲)
+        labels가 없거나 단일 class면 (SSL-only fallback):
+          색상 = modality (T1=파랑, PET=빨강)
+
+        회색 선: 같은 subject의 T1-PET 쌍 연결 (짧을수록 alignment 좋음)
         """
         try:
             import matplotlib.pyplot as plt
@@ -733,9 +739,15 @@ class Stage2Trainer(BaseTrainer):
         if len(idx_t1) < 5 or len(idx_pet) < 5:
             return
 
+        # class 구분 가능 여부 판단
+        use_class_color = (
+            labels is not None
+            and len(np.unique(labels[np.concatenate([idx_t1, idx_pet])])) >= 2
+        )
+
         layers = self.hook_layers
         n_layers = len(layers)
-        fig, axes = plt.subplots(1, n_layers, figsize=(6 * n_layers, 5.5))
+        fig, axes = plt.subplots(1, n_layers, figsize=(7 * n_layers, 6))
         if n_layers == 1:
             axes = [axes]
 
@@ -744,19 +756,22 @@ class Stage2Trainer(BaseTrainer):
             pet_f = pet_feats[L]
 
             # 벡터 구성
-            vecs, tags, sample_ptids = [], [], []
+            vecs, tags, sample_labels, sample_ptids = [], [], [], []
             for i in idx_t1:
                 vecs.append(t1_f[i].numpy())
-                tags.append(0)
+                tags.append(0)  # T1
+                sample_labels.append(int(labels[i]) if labels is not None else -1)
                 sample_ptids.append(ptids[i])
             t1_count = len(idx_t1)
             for i in idx_pet:
                 vecs.append(pet_f[i].numpy())
-                tags.append(1)
+                tags.append(1)  # PET
+                sample_labels.append(int(labels[i]) if labels is not None else -1)
                 sample_ptids.append(ptids[i])
 
             vecs_arr = np.stack(vecs, axis=0)
             tags_arr = np.array(tags)
+            labels_arr = np.array(sample_labels)
 
             if len(vecs_arr) < 10:
                 ax.set_title(f"L{L}: insufficient samples")
@@ -764,12 +779,9 @@ class Stage2Trainer(BaseTrainer):
 
             perp = min(30, len(vecs_arr) - 1)
             try:
-                # float64로 변환 (sklearn TSNE 요구사항)
                 vecs_arr = vecs_arr.astype(np.float64)
-                # NaN/Inf 체크 후 치환
                 if np.any(~np.isfinite(vecs_arr)):
                     vecs_arr = np.nan_to_num(vecs_arr, nan=0.0, posinf=1.0, neginf=-1.0)
-                # Add small noise to prevent NaN when features are nearly identical (collapsed)
                 vecs_arr = vecs_arr + np.random.default_rng(42).normal(0, 1e-4, vecs_arr.shape)
                 emb = TSNE(
                     n_components=2, perplexity=perp,
@@ -794,37 +806,64 @@ class Stage2Trainer(BaseTrainer):
             for t1_pt, pet_pt in line_pairs[:max_lines]:
                 ax.plot(
                     [t1_pt[0], pet_pt[0]], [t1_pt[1], pet_pt[1]],
-                    color="gray", alpha=0.3, linewidth=0.8, zorder=1,
+                    color="gray", alpha=0.25, linewidth=0.7, zorder=1,
                 )
 
-            sel_t1  = tags_arr == 0
-            sel_pet = tags_arr == 1
-            ax.scatter(
-                emb[sel_t1, 0], emb[sel_t1, 1],
-                c="#4C9BE8", marker="o", s=20, alpha=0.8,
-                label=f"T1 (n={sel_t1.sum()})", edgecolors="none", zorder=2,
-            )
-            ax.scatter(
-                emb[sel_pet, 0], emb[sel_pet, 1],
-                c="#E84C4C", marker="^", s=20, alpha=0.8,
-                label=f"PET (n={sel_pet.sum()})", edgecolors="none", zorder=2,
-            )
+            if use_class_color:
+                # 색상=class, 마커=modality
+                combos = [
+                    (0, 0, "#4C9BE8", "o",  "CN-T1"),
+                    (0, 1, "#4C9BE8", "^",  "CN-PET"),
+                    (1, 0, "#E84C4C", "o",  "AD-T1"),
+                    (1, 1, "#E84C4C", "^",  "AD-PET"),
+                ]
+                for cls_val, mod_val, color, marker, lbl in combos:
+                    sel = (labels_arr == cls_val) & (tags_arr == mod_val)
+                    n = sel.sum()
+                    if n == 0:
+                        continue
+                    ax.scatter(
+                        emb[sel, 0], emb[sel, 1],
+                        c=color, marker=marker, s=25, alpha=0.75,
+                        label=f"{lbl} (n={n})",
+                        edgecolors="white", linewidths=0.3, zorder=2,
+                    )
+            else:
+                # fallback: 색상=modality (기존 SSL 동작)
+                sel_t1  = tags_arr == 0
+                sel_pet = tags_arr == 1
+                ax.scatter(
+                    emb[sel_t1, 0], emb[sel_t1, 1],
+                    c="#4C9BE8", marker="o", s=20, alpha=0.8,
+                    label=f"T1 (n={sel_t1.sum()})", edgecolors="none", zorder=2,
+                )
+                ax.scatter(
+                    emb[sel_pet, 0], emb[sel_pet, 1],
+                    c="#E84C4C", marker="^", s=20, alpha=0.8,
+                    label=f"PET (n={sel_pet.sum()})", edgecolors="none", zorder=2,
+                )
 
             n_lines = min(len(line_pairs), max_lines)
             w = self.contrastive_weights[layers.index(L)]
             ax.set_title(
                 f"Layer {L}  (w={w})\n"
-                f"lines={n_lines} pairs | shorter=better alignment",
+                f"{n_lines} matched pairs | shorter=better alignment",
                 fontsize=9,
             )
-            ax.legend(fontsize=7, loc="best")
+            ax.legend(fontsize=7, loc="best", markerscale=1.2)
             ax.set_xlabel("dim-0"); ax.set_ylabel("dim-1")
 
-        fig.suptitle(
-            f"t-SNE per hook layer  epoch={epoch}\n"
-            f"● T1  ▲ PET  — gray line: matched subject pair",
-            fontsize=10, y=1.02,
-        )
+        if use_class_color:
+            suptitle = (
+                f"t-SNE per hook layer  epoch={epoch}\n"
+                f"Color: AD=red, CN=blue  |  Marker: T1=●, PET=▲  |  Gray line: same subject"
+            )
+        else:
+            suptitle = (
+                f"t-SNE per hook layer  epoch={epoch}\n"
+                f"● T1  ▲ PET  — gray line: matched subject pair"
+            )
+        fig.suptitle(suptitle, fontsize=10, y=1.02)
         plt.tight_layout()
 
         path = os.path.join(vis_dir, f"tsne_epoch{epoch:04d}.png")

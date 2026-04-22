@@ -50,6 +50,7 @@ from adclip.models.encoders import (
     ImageEncoderViT3D,
     ImageEncoderDistanceLoss3D,
     ImageEncoderBioMedCLIP2D,
+    ImageEncoderDINOv2_2D,
     TextEncoderDNABERTLSTM,
 )
 from adclip.models.latent_mae import LatentMAE
@@ -394,17 +395,19 @@ def parse_args():
 
     # T1
     g.add_argument("--t1-encoder", type=str, default="biomedclip2d",
-                   choices=["vit3d", "distanceloss3d", "biomedclip2d"])
+                   choices=["vit3d", "distanceloss3d", "biomedclip2d", "dinov2_2d"])
     g.add_argument("--t1-encoder-patch-size", type=int, nargs=3, default=[16, 16, 16],
                    help="t1-encoder=vit3d 또는 distanceloss3d일 때만 사용")
 
     # PET
     g.add_argument("--pet-encoder", type=str, default="biomedclip2d",
-                   choices=["vit3d", "biomedclip2d"])
+                   choices=["vit3d", "biomedclip2d", "dinov2_2d"])
     g.add_argument("--pet-encoder-patch-size", type=int, nargs=3, default=[16, 16, 16],
                    help="pet-encoder=vit3d일 때만 사용")
     g.add_argument("--biomedclip-model-name", type=str,
                    default="hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224")
+    g.add_argument("--dinov2-model-name", type=str, default="facebook/dinov2-base",
+                   help="DINOv2 HuggingFace model name (dinov2_2d encoder 사용 시)")
 
     # SNP
     g.add_argument("--snp-pt-path",      type=str, required=True)
@@ -529,6 +532,13 @@ def _build_encoders(args, num_genes):
             ckpt_path=args.t1_ckpt if not args.stage2_ckpt else None,
             in_chans=1,
         )
+    elif args.t1_encoder == "dinov2_2d":
+        t1_enc = ImageEncoderDINOv2_2D(
+            img_size=tuple(args.t1_img_size),
+            model_name=args.dinov2_model_name,
+            ckpt_path=args.t1_ckpt if not args.stage2_ckpt else None,
+            in_chans=1,
+        )
     else:
         t1_enc = ImageEncoderViT3D(
             img_size=tuple(args.t1_img_size),
@@ -541,6 +551,13 @@ def _build_encoders(args, num_genes):
         pet_enc = ImageEncoderBioMedCLIP2D(
             img_size=tuple(args.pet_img_size),
             model_name=args.biomedclip_model_name,
+            ckpt_path=args.pet_ckpt if not args.stage2_ckpt else None,
+            in_chans=1,
+        )
+    elif args.pet_encoder == "dinov2_2d":
+        pet_enc = ImageEncoderDINOv2_2D(
+            img_size=tuple(args.pet_img_size),
+            model_name=args.dinov2_model_name,
             ckpt_path=args.pet_ckpt if not args.stage2_ckpt else None,
             in_chans=1,
         )

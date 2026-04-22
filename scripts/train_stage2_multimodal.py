@@ -21,6 +21,7 @@ from adclip.models.encoders import (
     ImageEncoderDistanceLoss3D,
     TextEncoderDNABERTLSTM,
     ImageEncoderBioMedCLIP2D,
+    ImageEncoderDINOv2_2D,
 )
 from adclip.models.latent_mae import LatentMAE
 from adclip.models.multimodal import MultiModalStage2Model
@@ -116,7 +117,7 @@ def parse_args():
     # pretrained ckpt / encoder spec
     p.add_argument("--t1-ckpt", type=str, default=None)
     p.add_argument("--pet-ckpt", type=str, default=None)
-    p.add_argument("--t1-encoder", type=str, default="distanceloss3d", choices=["vit3d", "distanceloss3d", "biomedclip2d"])
+    p.add_argument("--t1-encoder", type=str, default="distanceloss3d", choices=["vit3d", "distanceloss3d", "biomedclip2d", "dinov2_2d"])
     p.add_argument(
         "--t1-patch-size", "--t1-encoder-patch-size",
         dest="t1_patch_size",
@@ -137,7 +138,7 @@ def parse_args():
         choices=["auto", "model_T", "model_S"],
         help="distanceloss.py ckpt에 model_T/model_S가 있을 때 어느 쪽 backbone을 쓸지 선택",
     )
-    p.add_argument("--pet-encoder", type=str, default="biomedclip2d", choices=["vit3d", "biomedclip2d"])
+    p.add_argument("--pet-encoder", type=str, default="biomedclip2d", choices=["vit3d", "biomedclip2d", "dinov2_2d"])
     p.add_argument(
         "--pet-patch-size",
         type=int,
@@ -151,6 +152,8 @@ def parse_args():
         help="PET modality에 orientation/resize/intensity transform 적용",
     )
     p.add_argument("--biomedclip-model-name", type=str, default="hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224")
+    p.add_argument("--dinov2-model-name", type=str, default="facebook/dinov2-base",
+                   help="DINOv2 HuggingFace model name (dinov2_2d encoder 사용 시)")
 
     # SNP(DNABERT+LSTM): ipynb 원본 로딩 방식만 사용
     p.add_argument("--snp-max-gene-len", type=int, default=128,
@@ -346,6 +349,13 @@ def main():
             ckpt_path=args.t1_ckpt,
             in_chans=1,
         )
+    elif args.t1_encoder == "dinov2_2d":
+        t1_enc = ImageEncoderDINOv2_2D(
+            img_size=args.t1_img_size,
+            model_name=args.dinov2_model_name,
+            ckpt_path=args.t1_ckpt,
+            in_chans=1,
+        )
     else:
         t1_enc = ImageEncoderViT3D(
             img_size=args.t1_img_size,
@@ -356,6 +366,13 @@ def main():
         pet_enc = ImageEncoderBioMedCLIP2D(
             img_size=args.pet_img_size,
             model_name=args.biomedclip_model_name,
+            ckpt_path=args.pet_ckpt,
+            in_chans=1,
+        )
+    elif args.pet_encoder == "dinov2_2d":
+        pet_enc = ImageEncoderDINOv2_2D(
+            img_size=args.pet_img_size,
+            model_name=args.dinov2_model_name,
             ckpt_path=args.pet_ckpt,
             in_chans=1,
         )
@@ -380,10 +397,10 @@ def main():
         num_genes=len(snp_gene_list),
     )
 
-    # pretrained 로드 (biomedclip2d는 ctor에서 ckpt를 로드하므로 건너뜀)
-    if args.t1_encoder not in ("distanceloss3d", "biomedclip2d"):
+    # pretrained 로드 (biomedclip2d/dinov2_2d는 ctor에서 ckpt를 로드하므로 건너뜀)
+    if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
         load_pretrained(t1_enc, args.t1_ckpt, strict=False, key=None)
-    if args.pet_encoder != "biomedclip2d":
+    if args.pet_encoder not in ("biomedclip2d", "dinov2_2d"):
         load_pretrained(pet_enc, args.pet_ckpt, strict=False, key=None)
 
     # Gradient checkpointing (OOM 방지용)

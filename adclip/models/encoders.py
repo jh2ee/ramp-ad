@@ -581,6 +581,232 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
         cls_feats = torch.stack(cls_list, dim=0)  # (K,B,D)
         return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last_hidden)
 
+class _DINOv2VitAdapter:
+    """
+    DINOv2 (HuggingFace Dinov2Model) 를 stage2가 기대하는
+    .vit.blocks / .vit.norm / .vit.pos_embed 인터페이스로 노출하는 thin adapter.
+    실제 파라미터를 복사하지 않고 참조만 연결한다.
+    """
+    def __init__(self, dinov2_model, num_patches: int):
+        # stage2에서 replace_linear_with_lora(enc.vit.blocks[idx], ...) 로 접근
+        self.blocks = dinov2_model.encoder.layer
+        # stage2에서 self.vit.norm(tokens) 로 접근
+        self.norm = dinov2_model.layernorm
+        # stage2에서 vit.pos_embed.size(1) - 1 로 패치 수 계산
+        # DINOv2는 pos_embed이 embeddings.position_embeddings (1, 1+Np, C)
+        # 직접 참조하되, 이미지 크기가 다르면 interpolate한 텐서를 넣어둠
+        self.pos_embed = dinov2_model.embeddings.position_embeddings
+
+
+class ImageEncoderDINOv2_2D(nn.Module):
+    """
+    DINOv2 (facebook/dinov2-base) 기반 2D 인코더.
+    - 입력: (B,C,D,H,W) 3D 볼륨 -> 2D slice로 펼쳐 DINOv2에 통과
+    - layer별 CLS를 slice 평균 후 반환 (return_layers는 1-based)
+    - last_hidden은 최종 layer token을 slice 평균해서 (B, 1+N, D)
+    - stage2 호환: .vit.blocks, .vit.norm, .vit.pos_embed 인터페이스 제공
+    - LoRA: replace_linear_with_lora(enc.vit.blocks[idx]) 로 적용 가능
+    """
+    def __init__(
+        self,
+        img_size: Tuple[int, int, int],
+        model_name: str = "facebook/dinov2-base",
+        ckpt_path: Optional[str] = None,
+        in_chans: int = 1,
+    ):
+        super().__init__()
+        from transformers import Dinov2Model, Dinov2Config
+
+        self.img_size = img_size
+        self.in_chans = int(in_chans)
+
+        dinov2 = Dinov2Model.from_pretrained(model_name)
+        self.dinov2 = dinov2
+        self.config = dinov2.config
+        self.hidden_size = self.config.hidden_size   # 768
+        self.patch_size_2d = self.config.patch_size   # 14
+
+        # 이미지 크기에 따른 패치 수 계산 (H, W 기준)
+        H, W = int(img_size[1]), int(img_size[2])
+        self.num_patches = (H // self.patch_size_2d) * (W // self.patch_size_2d)
+
+        # position embedding interpolation (pretrained 224→target HW)
+        self._interpolate_pos_embed(H, W)
+
+        # stage2 호환 인터페이스 (.vit.blocks, .vit.norm, .vit.pos_embed)
+        self.vit = _DINOv2VitAdapter(dinov2, self.num_patches)
+
+        self.use_grad_ckpt = False
+
+        if ckpt_path is not None:
+            self._load_pretrained_weights(ckpt_path)
+
+    def enable_grad_checkpointing(self):
+        self.use_grad_ckpt = True
+
+    def _interpolate_pos_embed(self, H: int, W: int):
+        """DINOv2 pretrained pos_embed을 현재 이미지 크기에 맞게 interpolate."""
+        pos_embed = self.dinov2.embeddings.position_embeddings  # (1, 1+Np_old, C)
+        Np_old = pos_embed.shape[1] - 1
+        Np_new = self.num_patches
+
+        if Np_old == Np_new:
+            return
+
+        cls_tok = pos_embed[:, :1, :]       # (1, 1, C)
+        pos_tok = pos_embed[:, 1:, :]       # (1, Np_old, C)
+        C = pos_tok.shape[-1]
+
+        gs_old = int(Np_old ** 0.5)
+        gs_new_h = H // self.patch_size_2d
+        gs_new_w = W // self.patch_size_2d
+
+        pos_tok = pos_tok.reshape(1, gs_old, gs_old, C).permute(0, 3, 1, 2)
+        pos_tok = F.interpolate(pos_tok, size=(gs_new_h, gs_new_w), mode="bicubic", align_corners=False)
+        pos_tok = pos_tok.permute(0, 2, 3, 1).reshape(1, gs_new_h * gs_new_w, C)
+
+        new_pos = torch.cat([cls_tok, pos_tok], dim=1)  # (1, 1+Np_new, C)
+        self.dinov2.embeddings.position_embeddings = nn.Parameter(new_pos)
+
+    def _load_pretrained_weights(self, ckpt_path: str):
+        """
+        train_ssl_2D.py (MAE2D + DINOv2_2D)로 학습된 체크포인트 로드.
+        다양한 prefix 래핑(encoder.dinov2.*, DDP module.*, PEFT base_model.*)을 처리.
+        """
+        print(f"[ImageEncoderDINOv2_2D] Loading checkpoint from: {ckpt_path}")
+        ckpt = torch.load(ckpt_path, map_location="cpu")
+        state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt.get("model", ckpt)))
+
+        if isinstance(ckpt, dict):
+            if "epoch" in ckpt:
+                print(f"  Checkpoint epoch: {ckpt['epoch']}")
+            if "val_loss" in ckpt:
+                try:
+                    print(f"  Checkpoint val_loss: {ckpt['val_loss']:.4f}")
+                except Exception:
+                    print(f"  Checkpoint val_loss: {ckpt['val_loss']}")
+
+        if not isinstance(state, dict):
+            raise ValueError("Checkpoint does not contain a valid state dict")
+
+        # DDP prefix 제거
+        state = {k.replace("module.", ""): v for k, v in state.items()}
+
+        # 다양한 prefix 정규화 → dinov2.* 으로 통일
+        PREFIXES = [
+            "encoder.dinov2.base_model.model.",   # PEFT-wrapped DINOv2
+            "encoder.dinov2.",                      # MAE2D.encoder.dinov2.*
+            "dinov2.base_model.model.",             # PEFT top-level
+            "dinov2.base_model.",
+            "base_model.model.",
+            "base_model.",
+        ]
+
+        def _strip_to_dinov2(k: str) -> Optional[str]:
+            """키를 dinov2.* 형태로 정규화. 관련 없는 키는 None 반환."""
+            for p in PREFIXES:
+                if k.startswith(p):
+                    return "dinov2." + k[len(p):]
+            if k.startswith("dinov2."):
+                return k
+            return None  # decoder, classifier 등 무관한 키
+
+        filtered = {}
+        skipped = []
+        lora_keys_found = False
+
+        model_sd = self.state_dict()
+        model_keys = set(model_sd.keys())
+
+        for k, v in state.items():
+            # LoRA adapter 키 스킵
+            if "lora_" in k:
+                lora_keys_found = True
+                skipped.append(k)
+                continue
+            # base_layer 키: LoRA 래핑된 원본 가중치 → .base_layer. 제거
+            if "base_layer" in k:
+                lora_keys_found = True
+                k_clean = k.replace(".base_layer.", ".")
+            else:
+                k_clean = k
+
+            new_key = _strip_to_dinov2(k_clean)
+            if new_key is None:
+                skipped.append(k)
+                continue
+
+            if new_key in model_keys and model_sd[new_key].shape == v.shape:
+                filtered[new_key] = v
+            else:
+                skipped.append(k)
+
+        print(f"  ✓ Detected LoRA-wrapped keys: {lora_keys_found}")
+        print(f"  Loading {len(filtered)} keys (filtered by name & shape)...")
+
+        missing, unexpected = self.load_state_dict(filtered, strict=False)
+
+        if missing:
+            print(f"  ⚠ Missing keys: {len(missing)}")
+            print(f"      Sample: {list(missing)[:5]}")
+        if unexpected:
+            print(f"  ⚠ Unexpected keys: {len(unexpected)}")
+            print(f"      Sample: {list(unexpected)[:5]}")
+
+        loaded_count = len(filtered) - len(unexpected)
+        print(f"  ✅ Loaded {loaded_count}/{len(filtered)} weights (strict=False)")
+
+    def _ensure_3ch(self, x2d: torch.Tensor) -> torch.Tensor:
+        """DINOv2는 3채널 입력을 기대. 1ch → 3ch repeat."""
+        c = x2d.size(1)
+        if c == 3:
+            return x2d
+        if c == 1:
+            return x2d.repeat(1, 3, 1, 1)
+        if c == 2:
+            return torch.cat([x2d, x2d[:, :1].contiguous()], dim=1)
+        return x2d[:, :3]
+
+    def forward(self, x: torch.Tensor, return_layers: List[int]):
+        """
+        x: (B, C, D, H, W)
+        return_layers: 1-based block index (예: 6, 9, 12)
+        """
+        # BioMedCLIP2D와 동일하게 fp32 강제 (NaN 방지)
+        device_type = x.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            return self._forward_impl(x.float(), return_layers)
+
+    def _forward_impl(self, x: torch.Tensor, return_layers: List[int]):
+        B, C, D, H, W = x.shape
+        x2d = x.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
+        x2d = self._ensure_3ch(x2d)
+
+        # DINOv2 embedding (patch_embed + cls_token + pos_embed)
+        tokens = self.dinov2.embeddings(x2d)  # (B*D, 1+Np, C)
+
+        cls_list = []
+        want = set(return_layers)
+        for i, layer in enumerate(self.dinov2.encoder.layer, start=1):  # 1-based
+            if self.use_grad_ckpt:
+                def run_layer(h, _layer=layer):
+                    out = _layer(h, output_attentions=False)
+                    return out[0] if isinstance(out, tuple) else out
+                tokens = grad_ckpt(run_layer, tokens, use_reentrant=False)
+            else:
+                out = layer(tokens, output_attentions=False)
+                tokens = out[0] if isinstance(out, tuple) else out
+            if i in want:
+                t_norm = self.dinov2.layernorm(tokens)
+                cls = t_norm[:, 0, :].view(B, D, -1).mean(dim=1)  # (B, 768)
+                cls_list.append(cls)
+
+        last_hidden = self.dinov2.layernorm(tokens)  # (B*D, 1+Np, 768)
+        last_hidden = last_hidden.view(B, D, last_hidden.size(1), last_hidden.size(2)).mean(dim=1)  # (B, 1+Np, 768)
+        cls_feats = torch.stack(cls_list, dim=0)  # (K, B, D)
+        return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last_hidden)
+
+
 class TextEncoderBERT(nn.Module):
     """
     SNP 텍스트용 BERT 인코더.
