@@ -7,13 +7,16 @@ import torch.nn as nn
 
 from .encoders import ImageEncoderDistanceLoss3D, ImageEncoderBioMedCLIP2D, TextEncoderDNABERTLSTM
 from .latent_mae import LatentMAE
+from .patch_feature_mae import PatchFeatureMAE
 from .heads import ProjectionHead, ClassifierHead, VarLenTransformerClassifier, MAEOutputClassifier
 
 class MultiModalStage2Model(nn.Module):
     """
     Stage2 모델(업데이트)
-      - recon_branch="cls": 각 모달 12층 CLS 3개를 (B,3,D)로 모아 latent MAE 복원
+      - recon_branch="cls":  각 모달 마지막 hook-layer CLS 3개를 (B,3,D)로 모아 latent MAE 복원
       - recon_branch="patch": 각 모달의 patch/sequence 토큰을 concat해 (B,T,D)로 latent MAE 복원
+      - patch_feature_mae:  모달리티별 독립 decoder로 중간 layer patch features 복원 (신규)
+                            t1_token_mask / pet_token_mask가 전달될 때만 활성화
     """
     def __init__(
         self,
@@ -24,6 +27,8 @@ class MultiModalStage2Model(nn.Module):
         proj_dim: int,
         temperature: float,
         latent_mae: Optional[LatentMAE] = None,
+        patch_feature_mae: Optional[PatchFeatureMAE] = None,  # 신규
+        target_layer: int = 6,                                 # 신규: 복원 target 레이어
         embed_dim: int = 768,
         snp_contrastive: bool = False,
     ):
@@ -45,6 +50,8 @@ class MultiModalStage2Model(nn.Module):
         })
 
         self.latent_mae = latent_mae
+        self.patch_feature_mae = patch_feature_mae
+        self.target_layer = target_layer
 
     def forward(
         self,
@@ -52,14 +59,35 @@ class MultiModalStage2Model(nn.Module):
         input_mask: Optional[torch.Tensor] = None,
         recon_branch: str = "cls",
         patch_mask: Optional[torch.Tensor] = None,
+        t1_token_mask: Optional[torch.Tensor] = None,   # 신규: (B, N_t1) bool, PatchFeatureMAE용
+        pet_token_mask: Optional[torch.Tensor] = None,  # 신규: (B, N_pet) bool, PatchFeatureMAE용
     ):
         """
-        input_mask: (B,3,D) recon_branch="cls"에서 사용. True 위치는 latent_mae 입력에서 mask 처리
-        patch_mask: (B,T,D) recon_branch="patch"에서 사용. True 위치는 latent_mae 입력에서 mask 처리
+        input_mask:     (B,3,D)  recon_branch="cls"에서 사용
+        patch_mask:     (B,T,D)  recon_branch="patch"에서 사용
+        t1_token_mask:  (B,N_t1) PatchFeatureMAE — 두 mask가 모두 제공될 때만 활성화
+        pet_token_mask: (B,N_pet) PatchFeatureMAE
+
+        반환:
+          - (feats, cls_tokens, None)          — no-recon 모드
+          - (feats, cls_tokens, mae_pred)      — latent MAE 모드 (기존)
+          - (feats, cls_tokens, mae_output_dict) — patch_feature_mae 모드 (신규)
         """
-        t1_out = self.t1_encoder(batch["t1"], return_layers=self.hook_layers)
-        pet_out = self.pet_encoder(batch["pet"], return_layers=self.hook_layers)
-        snp_out = self.snp_encoder(batch["snp_input_ids"], batch["snp_attention_mask"], return_layers=self.hook_layers)
+        # patch_feature_mae가 있으면 target_layer의 patch tokens도 추출
+        return_patch_at = (
+            self.target_layer
+            if (self.patch_feature_mae is not None
+                and t1_token_mask is not None
+                and pet_token_mask is not None)
+            else None
+        )
+
+        t1_out = self.t1_encoder(batch["t1"], return_layers=self.hook_layers,
+                                  return_patch_at=return_patch_at)
+        pet_out = self.pet_encoder(batch["pet"], return_layers=self.hook_layers,
+                                    return_patch_at=return_patch_at)
+        snp_out = self.snp_encoder(batch["snp_input_ids"], batch["snp_attention_mask"],
+                                    return_layers=self.hook_layers)
 
         feats = {}
         for i, L in enumerate(self.hook_layers):
@@ -75,7 +103,46 @@ class MultiModalStage2Model(nn.Module):
         snp_cls12 = snp_out.cls_feats[idx_last]
         cls_tokens = torch.stack([t1_cls12, pet_cls12, snp_cls12], dim=1)  # (B,3,D)
 
-        # --no-recon 모드: latent MAE 없이 contrastive features만 반환
+        # ── 신규: PatchFeatureMAE 분기 ─────────────────────────────────
+        # t1_token_mask / pet_token_mask가 모두 제공된 경우에만 활성화.
+        # --no-recon이거나 mask 미제공 시 아래 기존 latent MAE 분기로 fall-through.
+        if (
+            self.patch_feature_mae is not None
+            and t1_token_mask is not None
+            and pet_token_mask is not None
+        ):
+            t1_input  = t1_out.last_hidden[:, 1:, :]   # (B, N_t1, D) 최종 layer
+            pet_input = pet_out.last_hidden[:, 1:, :]  # (B, N_pet, D) 최종 layer
+
+            if t1_out.patch_hidden is None or pet_out.patch_hidden is None:
+                raise RuntimeError(
+                    f"patch_hidden is None — encoder에 return_patch_at={self.target_layer}이 "
+                    "전달되지 않았습니다. target_layer가 encoder depth 범위 내인지 확인하세요."
+                )
+            t1_target  = t1_out.patch_hidden[:, 1:, :]   # (B, N_t1, D) target_layer
+            pet_target = pet_out.patch_hidden[:, 1:, :]  # (B, N_pet, D) target_layer
+
+            snp_cls = snp_out.cls_feats[idx_last]  # (B, D) SNP conditioning
+
+            t1_pred, pet_pred = self.patch_feature_mae(
+                t1_input=t1_input,
+                pet_input=pet_input,
+                t1_mask=t1_token_mask,
+                pet_mask=pet_token_mask,
+                snp_feat=snp_cls,
+            )
+
+            mae_output = {
+                "t1_pred":   t1_pred,
+                "pet_pred":  pet_pred,
+                "t1_target": t1_target,
+                "pet_target": pet_target,
+                "t1_mask":   t1_token_mask,
+                "pet_mask":  pet_token_mask,
+            }
+            return feats, cls_tokens, mae_output
+
+        # ── 기존: --no-recon 모드 ──────────────────────────────────────
         if self.latent_mae is None:
             return feats, cls_tokens, None
 

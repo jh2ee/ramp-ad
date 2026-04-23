@@ -21,13 +21,15 @@ from monai.networks.nets import ViT
 class EncoderMultiLayerOutput:
     """
     layer별 CLS 임베딩들을 담는 구조체.
-    layers: 요청한 레이어 번호(1-based)
-    cls_feats: (len(layers), B, D)
-    last_hidden: (B, N, D) - 최종 토큰 전체
+    layers:      요청한 레이어 번호(1-based)
+    cls_feats:   (len(layers), B, D)
+    last_hidden: (B, 1+N, D) - 최종 토큰 전체
+    patch_hidden: (B, 1+N, D) or None - return_patch_at 레이어의 토큰 (PatchFeatureMAE용)
     """
     layers: List[int]
     cls_feats: torch.Tensor
     last_hidden: torch.Tensor
+    patch_hidden: Optional[torch.Tensor] = None
 
 class ImageEncoderViT3D(nn.Module):
     """
@@ -55,9 +57,11 @@ class ImageEncoderViT3D(nn.Module):
             mlp_ratio=mlp_ratio,
         )
 
-    def forward(self, x: torch.Tensor, return_layers: List[int]):
+    def forward(self, x: torch.Tensor, return_layers: List[int],
+                return_patch_at: Optional[int] = None):
         """
-        return_layers는 1-based 인덱스(예: 6,9,12)
+        return_layers: 1-based 인덱스(예: 6,9,12)
+        return_patch_at: 해당 레이어의 전체 patch 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
         """
         last, hiddens = self.vit(x, return_hidden_states=True)  # hiddens: depth개의 리스트, 각 (B,N,D)
 
@@ -67,8 +71,17 @@ class ImageEncoderViT3D(nn.Module):
             cls = hiddens[idx][:, 0]  # CLS token (B,D)
             cls_list.append(cls)
 
+        patch_hidden = None
+        if return_patch_at is not None:
+            idx = return_patch_at - 1
+            if 0 <= idx < len(hiddens):
+                patch_hidden = hiddens[idx]  # (B, 1+N, D)
+
         cls_feats = torch.stack(cls_list, dim=0)  # (K,B,D)
-        return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last)
+        return EncoderMultiLayerOutput(
+            layers=return_layers, cls_feats=cls_feats,
+            last_hidden=last, patch_hidden=patch_hidden,
+        )
 
 class ImageEncoderDistanceLoss3D(nn.Module):
     """
@@ -192,10 +205,13 @@ class ImageEncoderDistanceLoss3D(nn.Module):
         if unexpected:
             print(f"  unexpected (first 5) : {list(unexpected)[:5]}")
 
-    def forward(self, x: torch.Tensor, return_layers: List[int]):
+    def forward(self, x: torch.Tensor, return_layers: List[int],
+                return_patch_at: Optional[int] = None):
         """
         x: (B, C, H, W, D)
-        return_layers: 1-based block index (예: 6/9/12)
+        return_layers:   1-based block index (예: 6/9/12)
+        return_patch_at: 해당 레이어의 전체 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
+                         norm은 미적용 (중간 레이어는 raw tokens 반환)
         """
         B = x.size(0)
 
@@ -206,6 +222,7 @@ class ImageEncoderDistanceLoss3D(nn.Module):
 
         want = set(return_layers)
         cls_map: Dict[int, torch.Tensor] = {}
+        patch_hidden = None
 
         for i, blk in enumerate(self.vit.blocks, start=1):  # 1-based
             if self.use_grad_ckpt:
@@ -214,6 +231,9 @@ class ImageEncoderDistanceLoss3D(nn.Module):
                 tokens = blk(tokens)
             if i in want:
                 cls_map[i] = tokens[:, 0, :]  # (B,D)
+            if return_patch_at is not None and i == return_patch_at:
+                # raw tokens (no norm) — 최종 norm은 마지막 레이어에만 의미 있음
+                patch_hidden = tokens.detach().clone()  # (B, 1+N, D), stop_gradient
 
         # distanceloss.py MaskedViT.forward_encoder와 동일하게 norm 적용
         # norm 후 last_hidden 구성, 최종 레이어 CLS도 norm 적용값으로 교체
@@ -226,7 +246,10 @@ class ImageEncoderDistanceLoss3D(nn.Module):
             last_hidden = tokens
 
         cls_feats = torch.stack([cls_map[L] for L in return_layers], dim=0)  # (K,B,D)
-        return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last_hidden)
+        return EncoderMultiLayerOutput(
+            layers=return_layers, cls_feats=cls_feats,
+            last_hidden=last_hidden, patch_hidden=patch_hidden,
+        )
 
 class ImageEncoderBioMedCLIP2D(nn.Module):
     """
@@ -545,15 +568,17 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
             return torch.cat([x2d, third], dim=1)
         return x2d[:, :3]
 
-    def forward(self, x: torch.Tensor, return_layers: List[int]):
+    def forward(self, x: torch.Tensor, return_layers: List[int],
+                return_patch_at: Optional[int] = None):
         # x: (B,C,D,H,W)
         # B*D 슬라이스를 fp16으로 한 번에 처리하면 overflow → NaN 발생.
         # encoder forward 전체를 fp32로 강제한다.
         device_type = x.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            return self._forward_impl(x.float(), return_layers)
+            return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at)
 
-    def _forward_impl(self, x: torch.Tensor, return_layers: List[int]):
+    def _forward_impl(self, x: torch.Tensor, return_layers: List[int],
+                      return_patch_at: Optional[int] = None):
         B, C, D, H, W = x.shape
         x2d = x.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
         x2d = self._ensure_3ch(x2d)
@@ -566,6 +591,7 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
 
         cls_list = []
         want = set(return_layers)
+        patch_hidden = None
         for i, blk in enumerate(self.vit.blocks, start=1):  # 1-based
             if self.use_grad_ckpt:
                 tokens = grad_ckpt(blk, tokens, use_reentrant=False)
@@ -575,11 +601,19 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
                 t_norm = self.vit.norm(tokens)
                 cls = t_norm[:, 0, :].view(B, D, -1).mean(dim=1)  # (B,768)
                 cls_list.append(cls)
+            if return_patch_at is not None and i == return_patch_at:
+                # norm 후 slice 평균 (hook-layer CLS 추출과 동일한 방식)
+                t_norm = self.vit.norm(tokens)
+                ph = t_norm.view(B, D, t_norm.size(1), t_norm.size(2)).mean(dim=1)  # (B,1+N,D)
+                patch_hidden = ph.detach().clone()  # stop_gradient
 
         last_hidden = self.vit.norm(tokens)  # (B*D, 1+N, 768)
         last_hidden = last_hidden.view(B, D, last_hidden.size(1), last_hidden.size(2)).mean(dim=1)  # (B,1+N,768)
         cls_feats = torch.stack(cls_list, dim=0)  # (K,B,D)
-        return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last_hidden)
+        return EncoderMultiLayerOutput(
+            layers=return_layers, cls_feats=cls_feats,
+            last_hidden=last_hidden, patch_hidden=patch_hidden,
+        )
 
 class _DINOv2VitAdapter:
     """
@@ -767,17 +801,20 @@ class ImageEncoderDINOv2_2D(nn.Module):
             return torch.cat([x2d, x2d[:, :1].contiguous()], dim=1)
         return x2d[:, :3]
 
-    def forward(self, x: torch.Tensor, return_layers: List[int]):
+    def forward(self, x: torch.Tensor, return_layers: List[int],
+                return_patch_at: Optional[int] = None):
         """
         x: (B, C, D, H, W)
-        return_layers: 1-based block index (예: 6, 9, 12)
+        return_layers:   1-based block index (예: 6, 9, 12)
+        return_patch_at: 해당 레이어의 전체 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
         """
         # BioMedCLIP2D와 동일하게 fp32 강제 (NaN 방지)
         device_type = x.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            return self._forward_impl(x.float(), return_layers)
+            return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at)
 
-    def _forward_impl(self, x: torch.Tensor, return_layers: List[int]):
+    def _forward_impl(self, x: torch.Tensor, return_layers: List[int],
+                      return_patch_at: Optional[int] = None):
         B, C, D, H, W = x.shape
         x2d = x.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
         x2d = self._ensure_3ch(x2d)
@@ -787,6 +824,7 @@ class ImageEncoderDINOv2_2D(nn.Module):
 
         cls_list = []
         want = set(return_layers)
+        patch_hidden = None
         for i, layer in enumerate(self.dinov2.encoder.layer, start=1):  # 1-based
             if self.use_grad_ckpt:
                 def run_layer(h, _layer=layer):
@@ -800,11 +838,18 @@ class ImageEncoderDINOv2_2D(nn.Module):
                 t_norm = self.dinov2.layernorm(tokens)
                 cls = t_norm[:, 0, :].view(B, D, -1).mean(dim=1)  # (B, 768)
                 cls_list.append(cls)
+            if return_patch_at is not None and i == return_patch_at:
+                t_norm = self.dinov2.layernorm(tokens)
+                ph = t_norm.view(B, D, t_norm.size(1), t_norm.size(2)).mean(dim=1)  # (B,1+N,D)
+                patch_hidden = ph.detach().clone()  # stop_gradient
 
         last_hidden = self.dinov2.layernorm(tokens)  # (B*D, 1+Np, 768)
         last_hidden = last_hidden.view(B, D, last_hidden.size(1), last_hidden.size(2)).mean(dim=1)  # (B, 1+Np, 768)
         cls_feats = torch.stack(cls_list, dim=0)  # (K, B, D)
-        return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last_hidden)
+        return EncoderMultiLayerOutput(
+            layers=return_layers, cls_feats=cls_feats,
+            last_hidden=last_hidden, patch_hidden=patch_hidden,
+        )
 
 
 class TextEncoderBERT(nn.Module):

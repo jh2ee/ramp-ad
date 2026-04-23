@@ -14,13 +14,14 @@ Stage 2 (Pretraining)                    Stage 3 (Finetuning)
 │ T1 ─┐                   │              │ Stage2 checkpoint    │
 │ PET ─┼→ Contrastive     │   ckpt       │    ↓                 │
 │ SNP ─┘  + MAE Recon     │ ──────────→  │ Classifier head      │
-│      (+ Classification) │              │ (freeze/unfreeze)    │
+│      (+ SupCon / Cls)   │              │ (freeze/unfreeze)    │
 └─────────────────────────┘              └──────────────────────┘
 ```
 
 - **Stage 2 Unsupervised**: Contrastive + MAE reconstruction만
 - **Stage 2 Supervised**: 위 + Classification branch (joint training)
-- **Stage 3**: Stage2 backbone 위에 classifier만 (또는 일부) finetuning
+- **Stage 2 SupCon**: 위 + 마지막 hook layer에 Supervised Contrastive Loss 추가
+- **Stage 3**: Stage2 backbone 위에 classifier finetuning
 
 ---
 
@@ -41,8 +42,6 @@ pip install -e .
 ### Unsupervised (CL + MAE)
 
 ```bash
-cd adclip_project
-
 CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal.py \
   --csv /path/to/train.csv \
   --snp-pt-path /path/to/10gene.pt \
@@ -52,21 +51,18 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal.py \
   --t1-encoder biomedclip2d \
   --t1-ckpt /path/to/t1_pretrained.pth \
   --t1-img-size 128 128 128 \
-  --t1-patch-size 16 16 16 \
   --pet-encoder biomedclip2d \
   --pet-ckpt /path/to/pet_pretrained.pth \
   --pet-img-size 128 128 128 \
   --freeze-encoder snp \
   --hook-layers 6 9 12 \
-  --contrastive-weights 0.3 0.5 1.0 \
-  --recon-branch patch \
-  --recon-weight 5.0 \
+  --contrastive-weights 1.0 2.0 4.0 \
+  --recon-branch patch --recon-weight 1.0 \
+  --lora-target all --lora-r 32 --lora-alpha 64 \
   --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
-  --warmup-epochs 100 \
-  --synth-missing-prob 0.3 \
-  --lora-r 32 --lora-alpha 64 \
-  --epochs 1000 --lr 3e-5 --batch-size 4 \
-  --amp --grad-ckp \
+  --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
+  --epochs 1000 --lr 1e-4 --batch-size 12 \
+  --grad-ckp \
   --out-dir result/stage2/experiment_name
 ```
 
@@ -83,25 +79,52 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
   --t1-encoder biomedclip2d \
   --t1-ckpt /path/to/t1_pretrained.pth \
   --t1-img-size 128 128 128 \
-  --t1-patch-size 16 16 16 \
   --pet-encoder biomedclip2d \
   --pet-ckpt /path/to/pet_pretrained.pth \
   --pet-img-size 128 128 128 \
   --freeze-encoder snp \
   --hook-layers 6 9 12 \
-  --contrastive-weights 0.3 0.5 1.0 \
-  --recon-branch patch \
-  --recon-weight 5.0 \
-  --classifier-position encoder_cls \
-  --cls-weight 1.0 \
-  --loss-weighting fixed \
+  --contrastive-weights 1.0 2.0 4.0 \
+  --recon-branch patch --recon-weight 1.0 \
+  --classifier-position mae_encoder \
+  --loss-weighting kendall \
+  --lora-target all --lora-r 32 --lora-alpha 64 \
   --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
-  --warmup-epochs 100 \
-  --synth-missing-prob 0.3 \
-  --lora-r 32 --lora-alpha 64 \
-  --epochs 1000 --lr 3e-5 --batch-size 4 \
-  --amp --grad-ckp \
-  --patience 10 \
+  --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
+  --epochs 1000 --lr 1e-4 --batch-size 12 \
+  --grad-ckp --patience 50 \
+  --out-dir result/stage2/experiment_name
+```
+
+### SupCon (CL + SupCon + MAE)
+
+마지막 hook layer에 disease label 기반 Supervised Contrastive Loss를 추가. 분류기 없이 representation 자체가 label-aware하게 학습된다. Validation은 linear probe(LogisticRegression)로 모니터링.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supcon.py \
+  --csv /path/to/train.csv \
+  --val-csv /path/to/val.csv \
+  --snp-pt-path /path/to/10gene.pt \
+  --snp-lstm-ckpt /path/to/lstm_checkpoint.pt \
+  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
+  --snp-dnabert-config /path/to/bert-config-4/config.json \
+  --t1-encoder biomedclip2d \
+  --t1-ckpt /path/to/t1_pretrained.pth \
+  --t1-img-size 128 128 128 \
+  --pet-encoder biomedclip2d \
+  --pet-ckpt /path/to/pet_pretrained.pth \
+  --pet-img-size 128 128 128 \
+  --freeze-encoder snp \
+  --hook-layers 6 9 12 \
+  --contrastive-weights 1.0 2.0 4.0 \
+  --supcon-mode add --supcon-weight 1.0 --supcon-temperature 0.15 \
+  --recon-branch patch --recon-weight 1.0 \
+  --loss-weighting kendall \
+  --lora-target hook --lora-r 32 --lora-alpha 64 \
+  --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
+  --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
+  --epochs 1000 --lr 3e-4 --batch-size 12 \
+  --grad-ckp --patience 100 \
   --out-dir result/stage2/experiment_name
 ```
 
@@ -122,14 +145,21 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
 | (기본) | T1-PET 페어만 contrastive learning |
 | `--snp-contrastive` | SNP도 contrastive에 포함 → T1-PET, T1-SNP, PET-SNP 3쌍 |
 
-#### Classifier 위치 (supervised only)
+#### SupCon 모드 (`--supcon-mode`, supcon 스크립트 전용)
+
+| 값 | L6 | L9 | L12 (마지막) |
+|----|----|----|-------------|
+| `add` (기본) | InfoNCE | InfoNCE | InfoNCE + SupCon |
+| `replace` | InfoNCE | InfoNCE | SupCon만 |
+
+#### Classifier 위치 (supervised 전용)
 
 | `--classifier-position` | 구조 | 특징 |
 |--------------------------|------|------|
 | `encoder_cls` | 12th layer CLS → VarLenTransformerClassifier | Contrastive와 gradient 분리 |
 | `mae_encoder` | CLS → MAE encoder (unmasked) → MLP | Cross-modal fusion 활용. `--no-recon`과 비호환 |
 
-#### Loss 결합 전략 (supervised only)
+#### Loss 결합 전략
 
 | `--loss-weighting` | 설명 |
 |---------------------|------|
@@ -139,20 +169,30 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
 
 #### Encoder 선택
 
-| Modality | `--t1-encoder` / `--pet-encoder` | 설명 |
-|----------|-----------------------------------|------|
-| T1 | `biomedclip2d` | BioMedCLIP 2D ViT. 3D→2D slice 평균 |
-| T1 | `distanceloss3d` | MONAI 기반 3D ViT |
-| T1 | `vit3d` | 커스텀 3D ViT |
-| PET | `biomedclip2d` | (T1과 동일) |
-| PET | `vit3d` | 커스텀 3D ViT |
+| `--t1-encoder` / `--pet-encoder` | 설명 |
+|-----------------------------------|------|
+| `biomedclip2d` | BioMedCLIP 2D ViT. 3D→2D slice 평균 |
+| `dinov2_2d` | DINOv2 (facebook/dinov2-base) 기반 2D. HuggingFace 로드 |
+| `distanceloss3d` | MONAI 기반 3D ViT (T1 전용) |
+| `vit3d` | 커스텀 3D ViT |
 
-#### Encoder Freezing
+#### LoRA 설정
 
 ```bash
---freeze-encoder snp          # SNP만 동결 (LoRA도 삽입 안함)
---freeze-encoder t1 snp       # T1과 SNP 동결
---freeze-encoder t1 pet snp   # 전체 동결
+--lora-target hook     # hook-layers에만 LoRA 삽입
+--lora-target all      # 전체 encoder 블록에 LoRA 삽입
+--lora-r 32            # LoRA rank
+--lora-alpha 64        # LoRA alpha (scaling = alpha/r)
+```
+
+#### MAE 설정
+
+```bash
+--mae-depth 4          # encoder/decoder 공통 depth (fallback)
+--mae-enc-depth 4      # MAE encoder depth (개별 지정)
+--mae-dec-depth 2      # MAE decoder depth (개별 지정, 비대칭 가능)
+--mae-heads 8          # attention heads
+--embed-dim 768        # encoder output dimension
 ```
 
 #### Masking Schedule
@@ -161,15 +201,9 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
 --mask-start 0.50    # warmup 시작 mask ratio
 --mask-mid 0.75      # warmup 종료 시 ratio
 --mask-end 0.90      # 최종 ratio
---warmup-epochs 100  # warmup 기간 (full-modal only)
+--warmup-epochs 30   # warmup 기간 (full-modal only)
 --synth-missing-prob 0.3              # 전체 modality 랜덤 마스킹 확률
---synth-missing-warmup-epochs 150     # synth missing 시작 시점
-```
-
-#### Resume
-
-```bash
---resume result/stage2/experiment/stage2_epoch299.pt
+--synth-missing-warmup-epochs 50      # synth missing 시작 시점
 ```
 
 ---
@@ -178,31 +212,26 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
-  --train-csv /path/to/fold0_train.csv \
-  --val-csv /path/to/fold0_val.csv \
+  --train-csv /path/to/train.csv \
+  --val-csv /path/to/val.csv \
   --test-csv /path/to/test.csv \
-  --stage2-ckpt result/stage2/experiment/best_stage2.pt \
+  --stage2-ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
   --snp-pt-path /path/to/10gene.pt \
-  --snp-lstm-ckpt /path/to/lstm_checkpoint.pt \
   --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
   --snp-dnabert-config /path/to/bert-config-4/config.json \
-  --t1-encoder biomedclip2d \
-  --pet-encoder biomedclip2d \
-  --t1-img-size 128 128 128 \
-  --pet-img-size 128 128 128 \
+  --t1-encoder biomedclip2d --pet-encoder biomedclip2d \
+  --t1-img-size 128 128 128 --pet-img-size 128 128 128 \
   --hook-layers 6 9 12 \
-  --lora-r 32 --lora-alpha 64 \
-  --freeze-encoder snp \
+  --lora-r 32 --lora-alpha 64 --freeze-encoder snp \
   --classifier-mode mae_encoder \
   --mlp-hidden-dim 256 \
   --unfreeze lora \
   --epochs 50 --lr 1e-3 \
-  --amp \
   --patience 10 \
   --out-dir result/adnc/experiment/fold0
 ```
 
-> **중요**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r`, `--lora-alpha`, `--freeze-encoder` 등은 Stage2 학습 시와 **동일하게** 설정해야 checkpoint 로딩이 성공한다.
+> **중요**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r`, `--lora-alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-depth` 등은 Stage2 학습 시와 **동일하게** 설정해야 checkpoint 로딩이 성공한다.
 
 ### Stage 3 모드 옵션
 
@@ -210,52 +239,49 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
 
 | 모드 | 구조 | 설명 |
 |------|------|------|
-| `mae_encoder` | patch tokens → MAE encoder → mean pool → MLP | MAE의 cross-modal attention으로 fusion. **기본값** |
+| `mae_encoder` | patch tokens → MAE encoder → mean pool → MLP | MAE cross-modal attention으로 fusion. **기본값** |
 | `cls_mean` | modality CLS tokens → pooling → MLP | 단순 CLS 집약. 더 가벼움 |
-
-#### CLS Pooling (`--cls-pool`, cls_mean 전용)
-
-| 값 | 설명 |
-|----|------|
-| `mean` | 유효 modality의 단순 평균 |
-| `learnable` | modality별 학습가능 softmax 가중치 |
 
 #### MLP Head (`--mlp-hidden-dim`)
 
 | 값 | 구조 | 용도 |
 |----|------|------|
-| `0` | Linear(768 → 1) | **Linear probing** — backbone 평가용 |
-| `256` (기본) | Linear(768→256) → GELU → Dropout → Linear(256→1) | **MLP head** — 일반적 finetuning |
+| `0` | Linear(768 → 1) | **Linear probing** |
+| `256` (기본) | Linear(768→256) → GELU → Dropout → Linear(256→1) | **MLP head** |
 
 #### Unfreeze 전략 (`--unfreeze`)
 
-backbone의 어느 부분을 학습할지 결정한다. 복수 조합 가능.
+복수 조합 가능.
 
 | 값 | 학습 대상 | 용도 |
 |----|----------|------|
-| (미지정) | classifier만 | **Linear probing** 또는 **MLP-only** (--mlp-hidden-dim에 따라) |
-| `lora` | MAE encoder FFN에 LoRA 삽입 + mod/mask embedding | **추천**. Parameter-efficient finetuning |
+| (미지정) | classifier만 | Linear probing / MLP-only |
+| `lora` | MAE encoder에 LoRA 삽입 + mod/mask embedding | **추천** |
 | `mae` | MAE encoder 전체 + mod/mask embedding | 중간 비용 |
-| `enc_lora` | modality encoder의 기존 LoRA A,B 행렬 | Stage2에서 학습된 LoRA 미세조정 |
-| `full` | 전체 backbone | 과적합 위험 높음. 데이터 충분할 때만 |
+| `enc_lora` | modality encoder의 기존 LoRA A,B 행렬 | Stage2 LoRA 미세조정 |
+| `full` | 전체 backbone | 과적합 주의 |
 
-**조합 예시**:
 ```bash
---unfreeze lora              # MAE LoRA만
+--unfreeze lora              # MAE LoRA만 (추천)
 --unfreeze lora enc_lora     # MAE LoRA + encoder LoRA
---unfreeze mae enc_lora      # MAE 전체 + encoder LoRA
 ```
 
-#### 클래스 불균형 대응
+---
+
+## Visualization
+
+### 독립 t-SNE 시각화
+
+Stage2 checkpoint의 representation quality를 확인. 색상=disease class, 마커=modality.
 
 ```bash
---pos-weight 2.0    # BCEWithLogitsLoss의 양성 클래스 가중치 (AD가 소수일 때)
-```
-
-#### Test-only 모드
-
-```bash
---test-only --test-csv /path/to/test.csv    # 학습 skip, best_stage3.pt로 평가만
+python scripts/visualize_tsne.py \
+  --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
+  --csv data_split/adnc_5fold/fold0_val.csv \
+  --snp-pt-path /path/to/10gene.pt \
+  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
+  --snp-dnabert-config /path/to/bert-config-4/config.json \
+  --gpu 0
 ```
 
 ---
@@ -287,17 +313,6 @@ ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 }
 ```
 
-### 5-Fold CV Split
-
-```
-data_split/adnc_5fold/
-├── fold0_train.csv  (1326 samples, full 161 + missing 1165)
-├── fold0_val.csv    (41 samples, full-modal only)
-├── fold1_train.csv / fold1_val.csv
-├── ...
-└── fold4_train.csv / fold4_val.csv
-```
-
 ---
 
 ## Checkpoint 구조
@@ -310,11 +325,11 @@ data_split/adnc_5fold/
     "model": state_dict,           # MultiModalStage2Model
     "classifier": state_dict,      # (supervised only)
     "optim": optimizer_state,
-    "best_metric": float,
+    "best_auc": float,             # (supcon: linear probe AUC)
+    "best_acc": float,             # (supcon: linear probe ACC)
     "args": dict
 }
 ```
-크기: ~1.5GB
 
 ### Stage 3
 
@@ -328,65 +343,3 @@ data_split/adnc_5fold/
     "args": dict
 }
 ```
-크기: ~928MB
-
----
-
-## 주요 옵션 요약 (Quick Reference)
-
-### Stage 2 공통
-
-| 카테고리 | 옵션 | 기본값 | 설명 |
-|----------|------|--------|------|
-| 인코더 | `--t1-encoder` | `distanceloss3d` | T1 인코더 타입 |
-| 인코더 | `--pet-encoder` | `biomedclip2d` | PET 인코더 타입 |
-| 이미지 | `--t1-img-size` | 126 126 126 | T1 입력 크기 |
-| 이미지 | `--pet-img-size` | 128 128 128 | PET 입력 크기 |
-| Contrastive | `--hook-layers` | 6 9 12 | feature 추출 레이어 |
-| Contrastive | `--contrastive-weights` | 0.01 0.05 0.1 | layer별 CL 가중치 |
-| Contrastive | `--temperature` | 0.07 | InfoNCE temperature |
-| Contrastive | `--snp-contrastive` | False | SNP CL 포함 여부 |
-| MAE | `--recon-branch` | `cls`/`patch` | 복원 대상 |
-| MAE | `--recon-weight` | 1.0 | 복원 loss 가중치 |
-| MAE | `--no-recon` | False | MAE 비활성화 |
-| Masking | `--mask-start/mid/end` | 0.5/0.75/0.9 | mask ratio 스케줄 |
-| Masking | `--warmup-epochs` | 5 | warmup 기간 |
-| Masking | `--synth-missing-prob` | 0.3 | synthetic missing 확률 |
-| LoRA | `--lora-r` | 32 | LoRA rank |
-| LoRA | `--lora-alpha` | 64 | LoRA alpha |
-| Freeze | `--freeze-encoder` | [] | 동결할 인코더 |
-| 학습 | `--lr` | 1e-4 | learning rate |
-| 학습 | `--epochs` | 30 | epoch 수 |
-| 학습 | `--batch-size` | 2 | batch size |
-| 런타임 | `--amp` | False | Mixed precision |
-| 런타임 | `--grad-ckp` | False | Gradient checkpointing |
-
-### Stage 2 Supervised 추가
-
-| 카테고리 | 옵션 | 기본값 | 설명 |
-|----------|------|--------|------|
-| 분류기 | `--classifier-position` | `encoder_cls` | 분류기 위치 |
-| 분류기 | `--cls-weight` | 1.0 | 분류 loss 가중치 |
-| 분류기 | `--cls-depth` | 2 | Transformer depth (encoder_cls) |
-| 분류기 | `--cls-heads` | 4 | Attention heads (encoder_cls) |
-| 분류기 | `--cls-hidden-dim` | 256 | MLP hidden dim (mae_encoder) |
-| Loss | `--loss-weighting` | `fixed` | 가중치 전략 |
-| Loss | `--pos-weight` | 1.0 | BCE 양성 가중치 |
-| 데이터 | `--val-csv` | None | Validation CSV |
-| 조기종료 | `--patience` | 10 | Early stopping patience |
-
-### Stage 3
-
-| 카테고리 | 옵션 | 기본값 | 설명 |
-|----------|------|--------|------|
-| 필수 | `--stage2-ckpt` | - | Stage2 체크포인트 경로 |
-| 분류기 | `--classifier-mode` | `mae_encoder` | 분류기 모드 |
-| 분류기 | `--cls-pool` | `mean` | Pooling (cls_mean 전용) |
-| 분류기 | `--mlp-hidden-dim` | 256 | 0=linear probe, >0=MLP |
-| 분류기 | `--mlp-drop` | 0.1 | MLP dropout |
-| Unfreeze | `--unfreeze` | [] | 학습할 부분 (lora/mae/enc_lora/full) |
-| 학습 | `--lr` | 1e-3 | learning rate |
-| 학습 | `--epochs` | 50 | epoch 수 |
-| 학습 | `--pos-weight` | 1.0 | BCE 양성 가중치 |
-| 조기종료 | `--patience` | 10 | Early stopping patience |
-| 평가 | `--test-only` | False | 평가만 수행 |
