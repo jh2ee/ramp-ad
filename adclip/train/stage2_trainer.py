@@ -53,8 +53,8 @@ class Stage2Trainer(BaseTrainer):
         synth_missing_prob: float,
         synth_missing_warmup_epochs: int = None,  # None이면 warmup_epochs와 동일
 
-        # reconstruction branch (cls → dimension-wise, patch → token-wise 자동)
-        recon_branch: str = "cls",  # "cls" 또는 "patch"
+        # reconstruction branch (cls → dimension-wise, patch/slice → token-wise 자동)
+        recon_branch: str = "cls",  # "cls", "patch", "slice"
 
         # SNP를 contrastive pair에 포함할지 여부
         snp_contrastive: bool = False,
@@ -276,6 +276,79 @@ class Stage2Trainer(BaseTrainer):
 
         return input_mask, loss_mask, synth_full, ratio
 
+    def _build_slice_masks(self, model, batch: Dict[str, torch.Tensor], epoch: int, D: int):
+        """
+        slice mode 복원용 마스크 생성.
+        T1/PET를 per-slice (B*D_t1*N_t1 + D_pet*N_pet + G) 시퀀스로 취급.
+
+        반환:
+          - input_mask: (B, D_t1*N_t1 + D_pet*N_pet + G, D)
+          - loss_mask:  (B, D_t1*N_t1 + D_pet*N_pet + G, D)
+          - synth_full: (B, 3)
+          - ratio: float
+          - n_t1_total: int  (D_t1 * N_t1, T1 분리 기준)
+          - n_pet_total: int (D_pet * N_pet, PET 분리 기준)
+        """
+        B = batch["t1"].size(0)
+        device = batch["t1"].device
+
+        # 슬라이스 수
+        D_t1 = batch["t1"].size(2)   # (B, C, D, H, W) → dim 2 = depth
+        D_pet = batch["pet"].size(2)
+
+        # 슬라이스당 패치 수
+        n_t1  = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
+        n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
+        n_snp = int(batch["snp_input_ids"].size(1))
+
+        n_t1_total  = n_t1 * D_t1
+        n_pet_total = n_pet * D_pet
+
+        ratio = self._mask_ratio(epoch)
+
+        real_missing = torch.stack(
+            [batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1
+        )
+        synth_full = self._pick_synth_full(real_missing, epoch)
+
+        # valid token masks (slice 전체를 한 sample 단위로 처리)
+        valid_t1_tok  = (~batch["missing_t1"]).unsqueeze(1).expand(B, n_t1_total)
+        valid_pet_tok = (~batch["missing_pet"]).unsqueeze(1).expand(B, n_pet_total)
+
+        if n_snp > 0:
+            gene_valid = (batch["snp_attention_mask"].sum(dim=-1) > 1).bool()
+            attn = gene_valid
+        else:
+            attn = batch["snp_attention_mask"].new_zeros((B, 0), dtype=torch.bool)
+        valid_snp_tok = ((~batch["missing_snp"]).unsqueeze(1).expand(B, n_snp)) & attn
+
+        def _token_mask(n_tok, valid_tok, missing_flag, synth_flag):
+            if n_tok == 0:
+                empty = batch["t1"].new_zeros((B, 0, D), dtype=torch.bool)
+                return empty, empty
+            rand = torch.rand((B, n_tok, 1), device=device)
+            base = ((rand < ratio) & valid_tok.unsqueeze(-1)).expand(B, n_tok, D)
+            input_m = (base
+                       | missing_flag.view(B, 1, 1).expand(B, n_tok, D)
+                       | synth_flag.view(B, 1, 1).expand(B, n_tok, D))
+            loss_m = input_m.clone()
+            loss_m = loss_m & (~missing_flag.view(B, 1, 1).expand(B, n_tok, D))
+            loss_m = loss_m | synth_flag.view(B, 1, 1).expand(B, n_tok, D)
+            return input_m, loss_m
+
+        input_t1,  loss_t1  = _token_mask(n_t1_total,  valid_t1_tok,  batch["missing_t1"],  synth_full[:, 0])
+        input_pet, loss_pet = _token_mask(n_pet_total, valid_pet_tok, batch["missing_pet"], synth_full[:, 1])
+        input_snp, loss_snp = _token_mask(n_snp,       valid_snp_tok, batch["missing_snp"], synth_full[:, 2])
+
+        if n_snp > 0:
+            pad_mask = attn.unsqueeze(-1).expand(B, n_snp, D)
+            loss_snp = loss_snp & pad_mask
+
+        input_mask = torch.cat([input_t1, input_pet, input_snp], dim=1)
+        loss_mask  = torch.cat([loss_t1,  loss_pet,  loss_snp],  dim=1)
+
+        return input_mask, loss_mask, synth_full, ratio, n_t1_total, n_pet_total
+
     def _split_patch_recon_loss(
         self,
         pred: torch.Tensor,
@@ -331,6 +404,14 @@ class Stage2Trainer(BaseTrainer):
                     if _n_t1 is None:
                         _n_t1 = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
                         _n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
+                elif getattr(self, "recon_branch", "cls") == "slice":
+                    patch_input_mask, patch_loss_mask, synth_full, ratio, _n_t1, _n_pet = \
+                        self._build_slice_masks(model, batch, epoch, D)
+                    B = batch["t1"].size(0)
+                    dummy_cls_mask = batch["t1"].new_zeros((B, 3, D), dtype=torch.bool)
+                    input_mask = patch_input_mask
+                    loss_mask = patch_loss_mask
+                    recon_branch = "slice"
                 else:
                     input_mask, loss_mask, synth_full, ratio = self._build_cls_masks(batch, epoch, D)
                     recon_branch = "cls"
@@ -340,8 +421,8 @@ class Stage2Trainer(BaseTrainer):
 
             with autocast(enabled=self.amp):
                 if self.use_recon:
-                    if recon_branch == "patch":
-                        feats, tokens, mae_pred = model(batch, input_mask=dummy_cls_mask, recon_branch="patch", patch_mask=input_mask)
+                    if recon_branch in ("patch", "slice"):
+                        feats, tokens, mae_pred = model(batch, input_mask=dummy_cls_mask, recon_branch=recon_branch, patch_mask=input_mask)
                     else:
                         feats, tokens, mae_pred = model(batch, input_mask=input_mask, recon_branch="cls")
                 else:
@@ -381,7 +462,7 @@ class Stage2Trainer(BaseTrainer):
 
                 # per-modality recon (patch mode만)
                 r_t1_val = r_pet_val = r_snp_val = 0.0
-                if self.use_recon and recon_branch == "patch" and _n_t1 is not None:
+                if self.use_recon and recon_branch in ("patch", "slice") and _n_t1 is not None:
                     with torch.no_grad():
                         r_t1_t, r_pet_t, r_snp_t = self._split_patch_recon_loss(
                             mae_pred, tokens, loss_mask, _n_t1, _n_pet
@@ -424,7 +505,7 @@ class Stage2Trainer(BaseTrainer):
                 self.writer.add_scalar("step/loss_c",     c_val, self.global_step)
                 self.writer.add_scalar("step/loss_r",     r_val, self.global_step)
                 self.writer.add_scalar("step/mask_ratio", ratio, self.global_step)
-                if self.use_recon and recon_branch == "patch":
+                if self.use_recon and recon_branch in ("patch", "slice"):
                     self.writer.add_scalar("step/loss_r_t1",  r_t1_val,  self.global_step)
                     self.writer.add_scalar("step/loss_r_pet", r_pet_val, self.global_step)
                     self.writer.add_scalar("step/loss_r_snp", r_snp_val, self.global_step)

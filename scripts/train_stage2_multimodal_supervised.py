@@ -161,11 +161,14 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
     반환:
       feats       : contrastive projection features dict
       cls_tokens  : (B, 3, D)  — 항상 반환 (분류에 사용)
-      recon_tokens: (B, M, D)  — reconstruction target (cls: M=3, patch: M=T)
+      recon_tokens: (B, M, D)  — reconstruction target (cls: M=3, patch/slice: M=T)
       mae_pred    : (B, M, D) | None — MAE 복원 출력
     """
-    t1_out = model.t1_encoder(batch["t1"], return_layers=model.hook_layers)
-    pet_out = model.pet_encoder(batch["pet"], return_layers=model.hook_layers)
+    return_slices = (recon_branch == "slice")
+    t1_out = model.t1_encoder(batch["t1"], return_layers=model.hook_layers,
+                               return_slices=return_slices)
+    pet_out = model.pet_encoder(batch["pet"], return_layers=model.hook_layers,
+                                 return_slices=return_slices)
     snp_out = model.snp_encoder(
         batch["snp_input_ids"], batch["snp_attention_mask"],
         return_layers=model.hook_layers,
@@ -191,17 +194,26 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
     if model.latent_mae is None or (input_mask is None and patch_mask is None):
         return feats, cls_tokens, cls_tokens, None
 
-    if recon_branch == "patch":
+    if recon_branch in ("patch", "slice"):
         if patch_mask is None:
-            raise ValueError("patch_mask required for recon_branch='patch'")
-        t1_patch = t1_out.last_hidden[:, 1:, :]
-        pet_patch = pet_out.last_hidden[:, 1:, :]
-        snp_seq = snp_out.last_hidden
-        recon_tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)  # (B, T, D)
+            raise ValueError(f"patch_mask required for recon_branch='{recon_branch}'")
 
-        B = recon_tokens.size(0)
+        B = t1_out.last_hidden.size(0)
+        device = t1_out.last_hidden.device
+
+        if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
+            D_t1  = t1_out.num_slices
+            D_pet = pet_out.num_slices
+            t1_patch  = t1_out.last_hidden_slices.view(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
+            pet_patch = pet_out.last_hidden_slices.view(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
+        else:
+            t1_patch  = t1_out.last_hidden[:, 1:, :]
+            pet_patch = pet_out.last_hidden[:, 1:, :]
+
+        snp_seq = snp_out.last_hidden
+        recon_tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)
+
         n_t1, n_pet, n_snp = t1_patch.size(1), pet_patch.size(1), snp_seq.size(1)
-        device = recon_tokens.device
         mod_ids = torch.cat([
             torch.zeros((B, n_t1), dtype=torch.long, device=device),
             torch.ones((B, n_pet), dtype=torch.long, device=device),
@@ -399,7 +411,9 @@ def parse_args():
     g.add_argument("--mask-end", type=float, default=0.90)
     g.add_argument("--warmup-epochs", type=int, default=5)
 
-    g.add_argument("--recon-branch", type=str, default="cls", choices=["cls", "patch"])
+    g.add_argument("--recon-branch", type=str, default="cls", choices=["cls", "patch", "slice"],
+                   help="cls: CLS dimension-wise 복원. patch: averaged patch token-wise. "
+                        "slice: per-slice(B*D) token-wise (2D encoder 전용).")
 
     # ================================================================
     # [5] Encoder / Checkpoint
@@ -848,9 +862,14 @@ def main():
         if "loss_weighter" in ckpt and loss_weighter is not None:
             loss_weighter.load_state_dict(ckpt["loss_weighter"])
         optim.load_state_dict(ckpt["optim"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
         start_epoch = ckpt["epoch"] + 1
         best_metric = ckpt.get("best_metric", -1.0)
         best_loss = ckpt.get("best_loss", float("inf"))
+        patience_counter = ckpt.get("patience_counter", 0)
         logger.info(
             f"[resume] epoch {ckpt['epoch']} 로드 → start_epoch={start_epoch}, "
             f"best_metric={best_metric:.4f}, best_loss={best_loss:.4f}"
@@ -866,8 +885,12 @@ def main():
             "model": model.state_dict(),
             "classifier": classifier.state_dict(),
             "optim": optim.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
             "best_loss": best_loss,
             "best_metric": best_metric,
+            "patience_counter": patience_counter,
+            "global_step": global_step,
             "args": vars(args),
         }
         if loss_weighter is not None:
@@ -877,7 +900,9 @@ def main():
         return ckpt
 
     best_ckpt_path = os.path.join(args.out_dir, "best_stage2_sup.pt")
-    patience_counter = 0
+    latest_ckpt_path = os.path.join(args.out_dir, "latest_stage2_sup.pt")
+    if not args.resume:
+        patience_counter = 0
     global_step = start_epoch * len(train_loader)
 
     use_recon = not args.no_recon
@@ -921,6 +946,11 @@ def main():
                     if _n_t1 is None:
                         _n_t1 = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
                         _n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
+                elif recon_branch == "slice":
+                    patch_input_mask, patch_loss_mask, synth_full, ratio, _n_t1, _n_pet = \
+                        mask_helper._build_slice_masks(model, batch, epoch, D)
+                    input_mask = patch_input_mask
+                    loss_mask = patch_loss_mask
                 else:
                     cls_input_mask, cls_loss_mask, synth_full, ratio = \
                         mask_helper._build_cls_masks(batch, epoch, D)
@@ -932,9 +962,9 @@ def main():
             with autocast(enabled=args.amp):
                 # ── Forward ──
                 if use_recon:
-                    if recon_branch == "patch":
+                    if recon_branch in ("patch", "slice"):
                         feats, cls_tokens, recon_tokens, mae_pred = supervised_forward(
-                            model, batch, patch_mask=input_mask, recon_branch="patch",
+                            model, batch, patch_mask=input_mask, recon_branch=recon_branch,
                         )
                     else:
                         feats, cls_tokens, recon_tokens, mae_pred = supervised_forward(
@@ -1124,6 +1154,9 @@ def main():
             ckpt_path = os.path.join(args.out_dir, f"stage2_sup_epoch{epoch:03d}.pt")
             torch.save(_build_ckpt(epoch), ckpt_path)
             logger.info(f"  ckpt → {ckpt_path}")
+
+        # ── Latest checkpoint (매 epoch 덮어쓰기) ──
+        torch.save(_build_ckpt(epoch), latest_ckpt_path)
 
         # ── SSL Visualization (Stage2Trainer 재사용) ──
         if args.vis_interval > 0 and (epoch % args.vis_interval == 0 or is_last):

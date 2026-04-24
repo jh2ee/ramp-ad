@@ -199,8 +199,9 @@ def parse_args():
         "--recon-branch",
         type=str,
         default="patch",
-        choices=["cls", "patch"],
-        help="cls: 12층 CLS 3개(B,3,D) 복원, dimension-wise 마스킹. patch: ViT patch+SNP sequence concat(B,T,D) 복원, token-wise 마스킹.",
+        choices=["cls", "patch", "slice"],
+        help="cls: CLS 3개 dimension-wise 복원. patch: averaged patch+SNP token-wise 복원. "
+             "slice: per-slice(B*D) patch token-wise 복원 (2D encoder 전용, 메모리 D배 증가).",
     )
 
     args = p.parse_args()
@@ -509,9 +510,11 @@ def main():
         ckpt = torch.load(args.resume, map_location="cpu")
         model.load_state_dict(ckpt["model"])
         optim.load_state_dict(ckpt["optim"])
+        if "scaler" in ckpt:
+            trainer.scaler.load_state_dict(ckpt["scaler"])
         start_epoch = ckpt["epoch"] + 1
         best_loss = ckpt.get("best_loss", float("inf"))
-        trainer.global_step = start_epoch * len(loader)
+        trainer.global_step = ckpt.get("global_step", start_epoch * len(loader))
         logger.info(
             f"[resume] epoch {ckpt['epoch']} 체크포인트 로드 완료 → "
             f"start_epoch={start_epoch}, best_loss={best_loss:.4f}, global_step={trainer.global_step}"
@@ -520,7 +523,16 @@ def main():
         import gc as _gc; _gc.collect()
         torch.cuda.empty_cache()
 
+    def _build_ckpt(epoch):
+        return {
+            "epoch": epoch, "model": model.state_dict(),
+            "optim": optim.state_dict(), "scaler": trainer.scaler.state_dict(),
+            "best_loss": best_loss, "global_step": trainer.global_step,
+            "args": vars(args),
+        }
+
     best_ckpt_path = os.path.join(args.out_dir, "best_stage2.pt")
+    latest_ckpt_path = os.path.join(args.out_dir, "latest_stage2.pt")
 
     # --------- 학습 루프 ----------
     for epoch in range(start_epoch, args.epochs):
@@ -535,10 +547,7 @@ def main():
         # best loss 기반 저장
         if loss < best_loss:
             best_loss = loss
-            torch.save(
-                {"epoch": epoch, "model": model.state_dict(), "optim": optim.state_dict(), "best_loss": best_loss},
-                best_ckpt_path,
-            )
+            torch.save(_build_ckpt(epoch), best_ckpt_path)
             logger.info(f"  [best] loss={best_loss:.4f} → {best_ckpt_path}")
             if writer is not None:
                 writer.add_scalar("epoch/best_loss", best_loss, epoch)
@@ -547,8 +556,11 @@ def main():
         is_last = (epoch == args.epochs - 1)
         if args.checkpoint_interval > 0 and ((epoch + 1) % args.checkpoint_interval == 0 or is_last):
             ckpt_path = os.path.join(args.out_dir, f"stage2_epoch{epoch:03d}.pt")
-            torch.save({"epoch": epoch, "model": model.state_dict(), "optim": optim.state_dict(), "best_loss": best_loss}, ckpt_path)
+            torch.save(_build_ckpt(epoch), ckpt_path)
             logger.info(f"  ckpt → {ckpt_path}")
+
+        # latest checkpoint (매 epoch 덮어쓰기)
+        torch.save(_build_ckpt(epoch), latest_ckpt_path)
 
         # --------- Visualization ----------
         if args.vis_interval > 0 and (epoch % args.vis_interval == 0 or is_last):

@@ -21,15 +21,21 @@ from monai.networks.nets import ViT
 class EncoderMultiLayerOutput:
     """
     layer별 CLS 임베딩들을 담는 구조체.
-    layers:      요청한 레이어 번호(1-based)
-    cls_feats:   (len(layers), B, D)
-    last_hidden: (B, 1+N, D) - 최종 토큰 전체
-    patch_hidden: (B, 1+N, D) or None - return_patch_at 레이어의 토큰 (PatchFeatureMAE용)
+    layers:              요청한 레이어 번호(1-based)
+    cls_feats:           (len(layers), B, D)
+    last_hidden:         (B, 1+N, D) - 최종 토큰 전체 (slice 평균)
+    patch_hidden:        (B, 1+N, D) or None - return_patch_at 레이어 토큰 (slice 평균, detached)
+    patch_hidden_slices: (B*D, N, D) or None - return_patch_at 레이어 토큰 (slice별, detached). LatentMAE/PatchFeatureMAE slice 복원 target용
+    last_hidden_slices:  (B*D, N, D) or None - 최종 레이어 토큰 (slice별, NOT detached). slice 복원 decoder input용
+    num_slices:          D — 슬라이스 수 (2D 인코더에서만 의미 있음, 3D는 1)
     """
     layers: List[int]
     cls_feats: torch.Tensor
     last_hidden: torch.Tensor
     patch_hidden: Optional[torch.Tensor] = None
+    patch_hidden_slices: Optional[torch.Tensor] = None
+    last_hidden_slices: Optional[torch.Tensor] = None
+    num_slices: int = 1
 
 class ImageEncoderViT3D(nn.Module):
     """
@@ -569,16 +575,19 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
         return x2d[:, :3]
 
     def forward(self, x: torch.Tensor, return_layers: List[int],
-                return_patch_at: Optional[int] = None):
+                return_patch_at: Optional[int] = None,
+                return_slices: bool = False):
         # x: (B,C,D,H,W)
         # B*D 슬라이스를 fp16으로 한 번에 처리하면 overflow → NaN 발생.
         # encoder forward 전체를 fp32로 강제한다.
         device_type = x.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at)
+            return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at,
+                                      return_slices=return_slices)
 
     def _forward_impl(self, x: torch.Tensor, return_layers: List[int],
-                      return_patch_at: Optional[int] = None):
+                      return_patch_at: Optional[int] = None,
+                      return_slices: bool = False):
         B, C, D, H, W = x.shape
         x2d = x.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
         x2d = self._ensure_3ch(x2d)
@@ -592,6 +601,7 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
         cls_list = []
         want = set(return_layers)
         patch_hidden = None
+        patch_hidden_slices = None
         for i, blk in enumerate(self.vit.blocks, start=1):  # 1-based
             if self.use_grad_ckpt:
                 tokens = grad_ckpt(blk, tokens, use_reentrant=False)
@@ -602,17 +612,25 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
                 cls = t_norm[:, 0, :].view(B, D, -1).mean(dim=1)  # (B,768)
                 cls_list.append(cls)
             if return_patch_at is not None and i == return_patch_at:
-                # norm 후 slice 평균 (hook-layer CLS 추출과 동일한 방식)
                 t_norm = self.vit.norm(tokens)
                 ph = t_norm.view(B, D, t_norm.size(1), t_norm.size(2)).mean(dim=1)  # (B,1+N,D)
-                patch_hidden = ph.detach().clone()  # stop_gradient
+                patch_hidden = ph.detach().clone()  # stop_gradient (averaged)
+                if return_slices:
+                    # CLS 제외, (B*D, N, 768) — slice별, detached
+                    patch_hidden_slices = t_norm[:, 1:, :].detach().clone()
 
-        last_hidden = self.vit.norm(tokens)  # (B*D, 1+N, 768)
-        last_hidden = last_hidden.view(B, D, last_hidden.size(1), last_hidden.size(2)).mean(dim=1)  # (B,1+N,768)
+        last_norm = self.vit.norm(tokens)  # (B*D, 1+N, 768)
+        last_hidden = last_norm.view(B, D, last_norm.size(1), last_norm.size(2)).mean(dim=1)  # (B,1+N,768)
+        # return_slices=True 일 때: CLS 제외 per-slice last hidden, NOT detached (decoder input)
+        last_hidden_slices = last_norm[:, 1:, :] if return_slices else None  # (B*D, N, 768)
+
         cls_feats = torch.stack(cls_list, dim=0)  # (K,B,D)
         return EncoderMultiLayerOutput(
             layers=return_layers, cls_feats=cls_feats,
             last_hidden=last_hidden, patch_hidden=patch_hidden,
+            patch_hidden_slices=patch_hidden_slices,
+            last_hidden_slices=last_hidden_slices,
+            num_slices=D,
         )
 
 class _DINOv2VitAdapter:
@@ -802,19 +820,22 @@ class ImageEncoderDINOv2_2D(nn.Module):
         return x2d[:, :3]
 
     def forward(self, x: torch.Tensor, return_layers: List[int],
-                return_patch_at: Optional[int] = None):
+                return_patch_at: Optional[int] = None,
+                return_slices: bool = False):
         """
         x: (B, C, D, H, W)
         return_layers:   1-based block index (예: 6, 9, 12)
         return_patch_at: 해당 레이어의 전체 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
+        return_slices:   True이면 slice 평균 전 (B*D, N, 768)을 last_hidden_slices에 저장
         """
-        # BioMedCLIP2D와 동일하게 fp32 강제 (NaN 방지)
         device_type = x.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at)
+            return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at,
+                                      return_slices=return_slices)
 
     def _forward_impl(self, x: torch.Tensor, return_layers: List[int],
-                      return_patch_at: Optional[int] = None):
+                      return_patch_at: Optional[int] = None,
+                      return_slices: bool = False):
         B, C, D, H, W = x.shape
         x2d = x.permute(0, 2, 1, 3, 4).reshape(B * D, C, H, W)
         x2d = self._ensure_3ch(x2d)
@@ -825,6 +846,7 @@ class ImageEncoderDINOv2_2D(nn.Module):
         cls_list = []
         want = set(return_layers)
         patch_hidden = None
+        patch_hidden_slices = None
         for i, layer in enumerate(self.dinov2.encoder.layer, start=1):  # 1-based
             if self.use_grad_ckpt:
                 def run_layer(h, _layer=layer):
@@ -841,14 +863,21 @@ class ImageEncoderDINOv2_2D(nn.Module):
             if return_patch_at is not None and i == return_patch_at:
                 t_norm = self.dinov2.layernorm(tokens)
                 ph = t_norm.view(B, D, t_norm.size(1), t_norm.size(2)).mean(dim=1)  # (B,1+N,D)
-                patch_hidden = ph.detach().clone()  # stop_gradient
+                patch_hidden = ph.detach().clone()  # stop_gradient (averaged)
+                if return_slices:
+                    patch_hidden_slices = t_norm[:, 1:, :].detach().clone()  # (B*D, N, 768)
 
-        last_hidden = self.dinov2.layernorm(tokens)  # (B*D, 1+Np, 768)
-        last_hidden = last_hidden.view(B, D, last_hidden.size(1), last_hidden.size(2)).mean(dim=1)  # (B, 1+Np, 768)
+        last_norm = self.dinov2.layernorm(tokens)  # (B*D, 1+Np, 768)
+        last_hidden = last_norm.view(B, D, last_norm.size(1), last_norm.size(2)).mean(dim=1)  # (B, 1+Np, 768)
+        last_hidden_slices = last_norm[:, 1:, :] if return_slices else None  # (B*D, N, 768)
+
         cls_feats = torch.stack(cls_list, dim=0)  # (K, B, D)
         return EncoderMultiLayerOutput(
             layers=return_layers, cls_feats=cls_feats,
             last_hidden=last_hidden, patch_hidden=patch_hidden,
+            patch_hidden_slices=patch_hidden_slices,
+            last_hidden_slices=last_hidden_slices,
+            num_slices=D,
         )
 
 

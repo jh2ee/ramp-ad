@@ -20,7 +20,8 @@ Loss 구성:
 
 기존 CLI 옵션 최대 유지 (supcon 스크립트와 동일 인터페이스).
 새 옵션: --target-layer, --decoder-depth, --decoder-heads,
-         --decoder-mlp-ratio, --snp-conditioning, --shared-decoder
+         --decoder-mlp-ratio, --snp-conditioning, --shared-decoder,
+         --recon-branch {patch|slice}
 
 Usage:
   python train_stage2_multimodal_patchmae.py \\
@@ -284,6 +285,10 @@ def parse_args():
                    help="SNP CLS → FiLM conditioning on T1/PET decoder")
     g.add_argument("--shared-decoder",    action="store_true",
                    help="T1/PET 동일 decoder 사용 (ablation용, 기본은 modality-specific)")
+    g.add_argument("--recon-branch",      type=str, default="patch",
+                   choices=["patch", "slice"],
+                   help="patch: slice 평균 후 averaged PatchFeatureMAE 복원 (기본). "
+                        "slice: per-slice(B*D) 독립 복원 (2D encoder 전용, 메모리 D배 증가).")
 
     # ── SupCon (optional, supcon 스크립트와 동일) ────────────────────
     g.add_argument("--supcon-weight",      type=float, default=0.0,
@@ -689,7 +694,7 @@ def main():
         warmup_epochs=args.warmup_epochs, max_epochs=args.epochs,
         synth_missing_prob=args.synth_missing_prob,
         synth_missing_warmup_epochs=args.synth_missing_warmup_epochs,
-        recon_branch="cls",        # 부모 호환용 (실제로는 token-level masking 사용)
+        recon_branch=args.recon_branch,
         snp_contrastive=args.snp_contrastive,
         contrastive_weights=args.contrastive_weights,
         recon_weight=args.recon_weight,
@@ -712,10 +717,15 @@ def main():
         if "loss_weighter" in ckpt and loss_weighter is not None:
             loss_weighter.load_state_dict(ckpt["loss_weighter"])
         optim.load_state_dict(ckpt["optim"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
         start_epoch = ckpt["epoch"] + 1
         best_auc  = ckpt.get("best_auc",  -1.0)
         best_acc  = ckpt.get("best_acc",  -1.0)
         best_loss = ckpt.get("best_loss", float("inf"))
+        patience_counter = ckpt.get("patience_counter", 0)
         logger.info(
             f"[resume] epoch {ckpt['epoch']} 로드 → start_epoch={start_epoch}  "
             f"best_auc={best_auc:.4f}  best_acc={best_acc:.4f}"
@@ -726,7 +736,11 @@ def main():
         ckpt = {
             "epoch": epoch, "model": model.state_dict(),
             "optim": optim.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
             "best_loss": best_loss, "best_auc": best_auc, "best_acc": best_acc,
+            "patience_counter": patience_counter,
+            "global_step": global_step,
             "args": vars(args),
         }
         if loss_weighter is not None:
@@ -738,7 +752,9 @@ def main():
     best_loss_ckpt_path = os.path.join(args.out_dir, "best_loss_stage2_patchmae.pt")
     best_auc_ckpt_path  = os.path.join(args.out_dir, "best_auc_stage2_patchmae.pt")
     best_acc_ckpt_path  = os.path.join(args.out_dir, "best_acc_stage2_patchmae.pt")
-    patience_counter = 0
+    latest_ckpt_path    = os.path.join(args.out_dir, "latest_stage2_patchmae.pt")
+    if not args.resume:
+        patience_counter = 0
     global_step = start_epoch * len(train_loader)
     D = args.embed_dim
 
@@ -778,6 +794,7 @@ def main():
                 if use_recon:
                     feats, cls_tokens, mae_output = model(
                         batch,
+                        recon_branch=args.recon_branch,
                         t1_token_mask=t1_in,
                         pet_token_mask=pet_in,
                     )
@@ -840,6 +857,8 @@ def main():
 
                 # ── Reconstruction loss ────────────────────────────────
                 if use_recon and mae_output is not None:
+                    # slice 모드: _build_token_masks()가 이미 (B*D, N) 마스크를 반환하므로
+                    # mae_output["t1_pred"/"t1_target"]과 shape이 일치. 별도 확장 불필요.
                     r_t1  = patch_feature_recon_loss(
                         mae_output["t1_pred"], mae_output["t1_target"], t1_loss_mask
                     )
@@ -1007,6 +1026,9 @@ def main():
             ckpt_path = os.path.join(args.out_dir, f"stage2_patchmae_epoch{epoch:03d}.pt")
             torch.save(_build_ckpt(epoch), ckpt_path)
             logger.info(f"  ckpt → {ckpt_path}")
+
+        # ── Latest checkpoint (매 epoch 덮어쓰기) ──
+        torch.save(_build_ckpt(epoch), latest_ckpt_path)
 
         # ── SSL Visualization ───────────────────────────────────────────
         if args.vis_interval > 0 and (epoch % args.vis_interval == 0 or is_last):

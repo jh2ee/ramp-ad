@@ -64,7 +64,7 @@ class MultiModalStage2Model(nn.Module):
     ):
         """
         input_mask:     (B,3,D)  recon_branch="cls"에서 사용
-        patch_mask:     (B,T,D)  recon_branch="patch"에서 사용
+        patch_mask:     (B,T,D)  recon_branch="patch"/"slice"에서 사용
         t1_token_mask:  (B,N_t1) PatchFeatureMAE — 두 mask가 모두 제공될 때만 활성화
         pet_token_mask: (B,N_pet) PatchFeatureMAE
 
@@ -73,6 +73,8 @@ class MultiModalStage2Model(nn.Module):
           - (feats, cls_tokens, mae_pred)      — latent MAE 모드 (기존)
           - (feats, cls_tokens, mae_output_dict) — patch_feature_mae 모드 (신규)
         """
+        return_slices = (recon_branch == "slice")
+
         # patch_feature_mae가 있으면 target_layer의 patch tokens도 추출
         return_patch_at = (
             self.target_layer
@@ -83,9 +85,11 @@ class MultiModalStage2Model(nn.Module):
         )
 
         t1_out = self.t1_encoder(batch["t1"], return_layers=self.hook_layers,
-                                  return_patch_at=return_patch_at)
+                                  return_patch_at=return_patch_at,
+                                  return_slices=return_slices)
         pet_out = self.pet_encoder(batch["pet"], return_layers=self.hook_layers,
-                                    return_patch_at=return_patch_at)
+                                    return_patch_at=return_patch_at,
+                                    return_slices=return_slices)
         snp_out = self.snp_encoder(batch["snp_input_ids"], batch["snp_attention_mask"],
                                     return_layers=self.hook_layers)
 
@@ -111,34 +115,66 @@ class MultiModalStage2Model(nn.Module):
             and t1_token_mask is not None
             and pet_token_mask is not None
         ):
-            t1_input  = t1_out.last_hidden[:, 1:, :]   # (B, N_t1, D) 최종 layer
-            pet_input = pet_out.last_hidden[:, 1:, :]  # (B, N_pet, D) 최종 layer
-
             if t1_out.patch_hidden is None or pet_out.patch_hidden is None:
                 raise RuntimeError(
                     f"patch_hidden is None — encoder에 return_patch_at={self.target_layer}이 "
                     "전달되지 않았습니다. target_layer가 encoder depth 범위 내인지 확인하세요."
                 )
-            t1_target  = t1_out.patch_hidden[:, 1:, :]   # (B, N_t1, D) target_layer
-            pet_target = pet_out.patch_hidden[:, 1:, :]  # (B, N_pet, D) target_layer
+
+            B = t1_out.last_hidden.size(0)  # 원본 batch size (항상 B)
+
+            if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
+                # per-slice: (B*D, N, 768) — 각 slice 독립 처리
+                # _build_token_masks()가 이미 (B*D, N) 마스크를 반환하므로 확장 불필요
+                t1_input     = t1_out.last_hidden_slices    # (B*D_t1, N_t1, 768)
+                t1_target    = t1_out.patch_hidden_slices   # (B*D_t1, N_t1, 768) detached
+                t1_mask_used = t1_token_mask                # (B*D_t1, N_t1)
+                D_t1 = t1_out.num_slices
+            else:
+                # averaged (기본): (B, N, 768)
+                t1_input    = t1_out.last_hidden[:, 1:, :]
+                t1_target   = t1_out.patch_hidden[:, 1:, :]
+                t1_mask_used = t1_token_mask
+
+            if recon_branch == "slice" and pet_out.last_hidden_slices is not None:
+                pet_input     = pet_out.last_hidden_slices   # (B*D_pet, N_pet, 768)
+                pet_target    = pet_out.patch_hidden_slices  # (B*D_pet, N_pet, 768) detached
+                pet_mask_used = pet_token_mask                # (B*D_pet, N_pet)
+                D_pet = pet_out.num_slices
+            else:
+                pet_input    = pet_out.last_hidden[:, 1:, :]
+                pet_target   = pet_out.patch_hidden[:, 1:, :]
+                pet_mask_used = pet_token_mask
 
             snp_cls = snp_out.cls_feats[idx_last]  # (B, D) SNP conditioning
 
-            t1_pred, pet_pred = self.patch_feature_mae(
-                t1_input=t1_input,
-                pet_input=pet_input,
-                t1_mask=t1_token_mask,
-                pet_mask=pet_token_mask,
-                snp_feat=snp_cls,
-            )
+            if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
+                # D_t1 ≠ D_pet 가능 → _decode_one을 모달리티별 개별 호출
+                # SNP: (B, D) → (B*D_mod, D) 확장
+                snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
+                snp_pet = snp_cls.unsqueeze(1).expand(B, D_pet, -1).reshape(B * D_pet, -1)
+                t1_pred = self.patch_feature_mae._decode_one(
+                    t1_input, t1_mask_used, self.patch_feature_mae.t1_decoder, snp_t1,
+                )
+                pet_pred = self.patch_feature_mae._decode_one(
+                    pet_input, pet_mask_used, self.patch_feature_mae.pet_decoder, snp_pet,
+                )
+            else:
+                t1_pred, pet_pred = self.patch_feature_mae(
+                    t1_input=t1_input,
+                    pet_input=pet_input,
+                    t1_mask=t1_mask_used,
+                    pet_mask=pet_mask_used,
+                    snp_feat=snp_cls,
+                )
 
             mae_output = {
                 "t1_pred":   t1_pred,
                 "pet_pred":  pet_pred,
                 "t1_target": t1_target,
                 "pet_target": pet_target,
-                "t1_mask":   t1_token_mask,
-                "pet_mask":  pet_token_mask,
+                "t1_mask":   t1_mask_used,
+                "pet_mask":  pet_mask_used,
             }
             return feats, cls_tokens, mae_output
 
@@ -146,25 +182,32 @@ class MultiModalStage2Model(nn.Module):
         if self.latent_mae is None:
             return feats, cls_tokens, None
 
-        if recon_branch == "patch":
+        if recon_branch in ("patch", "slice"):
             if patch_mask is None:
-                raise ValueError("patch_mask must be provided when recon_branch='patch'")
+                raise ValueError(f"patch_mask must be provided when recon_branch='{recon_branch}'")
 
-            # ViT: (B, 1+N, D) -> CLS 제외 patch 토큰 (B, N, D)
-            t1_patch = t1_out.last_hidden[:, 1:, :]
-            pet_patch = pet_out.last_hidden[:, 1:, :]
+            B = t1_out.last_hidden.size(0)
+            device = t1_out.last_hidden.device
 
-            # SNP: (B, G, D) -> per-gene 임베딩 (CLS 없음, 전체 사용)
+            if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
+                # (B*D, N, 768) → reshape → (B, D*N, 768): slice를 token 차원에 누적
+                D_t1  = t1_out.num_slices
+                D_pet = pet_out.num_slices
+                t1_patch  = t1_out.last_hidden_slices.view(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
+                pet_patch = pet_out.last_hidden_slices.view(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
+            else:
+                # averaged (B, N, 768)
+                t1_patch  = t1_out.last_hidden[:, 1:, :]
+                pet_patch = pet_out.last_hidden[:, 1:, :]
+
+            # SNP: (B, G, D) — slice 없음, 그대로 사용
             snp_seq = snp_out.last_hidden
 
             tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)  # (B, T, D)
 
-            # 모달리티 id: 0=t1, 1=pet, 2=snp (각 토큰별)
-            B = tokens.size(0)
             n_t1 = t1_patch.size(1)
             n_pet = pet_patch.size(1)
             n_snp = snp_seq.size(1)
-            device = tokens.device
             mod_ids = torch.cat(
                 [
                     torch.zeros((B, n_t1), dtype=torch.long, device=device),

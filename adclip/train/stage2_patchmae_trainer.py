@@ -73,21 +73,16 @@ class Stage2PatchMAETrainer(Stage2Trainer):
         epoch: int,
     ):
         """
-        T1/PET 토큰 단위 마스크 생성.
-        SNP는 reconstruction 대상이 아니므로 mask 없음.
+        T1/PET 토큰 단위 마스크 생성. SNP는 reconstruction 대상이 아니므로 mask 없음.
 
-        masking 정책 (기존 Stage2Trainer와 동일):
-          - random token masking (ratio = _mask_ratio(epoch))
-          - real missing → 전체 토큰 mask (입력용), loss에서 제외
-          - synth full   → 전체 토큰 mask (입력용 + loss 포함)
+        recon_branch == "slice" 일 때:
+          각 slice를 독립 처리 → mask shape (B*D, N_t1) / (B*D, N_pet)
+          missing/synth 플래그는 sample 단위(B)에서 slice 단위(B*D)로 확장
+        recon_branch != "slice" (기본, "patch") 일 때:
+          averaged 복원 → mask shape (B, N_t1) / (B, N_pet)
 
         반환:
-          t1_input_mask  (B, N_t1) bool — forward 시 mask_token 치환
-          pet_input_mask (B, N_pet) bool
-          t1_loss_mask   (B, N_t1) bool — loss 계산 포함 여부
-          pet_loss_mask  (B, N_pet) bool
-          synth_full     (B, 3)    bool — 합성 full masking 여부
-          ratio          float          — 현재 epoch mask ratio
+          t1_input_mask, pet_input_mask, t1_loss_mask, pet_loss_mask, synth_full, ratio
         """
         B      = batch["t1"].size(0)
         device = batch["t1"].device
@@ -101,31 +96,57 @@ class Stage2PatchMAETrainer(Stage2Trainer):
         )  # (B, 3)
         synth_full = self._pick_synth_full(real_missing, epoch)  # (B, 3)
 
-        def _tok_mask(n_tok: int, missing_flag: torch.Tensor, synth_flag: torch.Tensor):
-            """
-            missing_flag: (B,) bool — 실제 누락 모달리티
-            synth_flag:   (B,) bool — 합성 full masking 대상
-            반환: (input_mask, loss_mask) 각 (B, n_tok)
-            """
-            # 존재하는 샘플에서만 random token masking
-            valid_tok = ~missing_flag  # (B,)
-            rand = torch.rand((B, n_tok), device=device)
-            base = (rand < ratio) & valid_tok.unsqueeze(1)  # (B, n_tok)
+        use_slice = getattr(self, "recon_branch", "patch") == "slice"
 
-            # real missing → 전체 토큰 마스크 (입력만, loss 제외)
-            input_m = base | missing_flag.unsqueeze(1).expand(B, n_tok)
-            # synth full → 전체 토큰 마스크 (입력 + loss)
-            input_m = input_m | synth_flag.unsqueeze(1).expand(B, n_tok)
+        if use_slice:
+            # slice 모드: mask shape (B*D, N)
+            D_t1  = batch["t1"].size(2)   # (B, C, D, H, W)
+            D_pet = batch["pet"].size(2)
 
-            # loss mask: input_m 중 real missing 제외, synth full 포함
-            loss_m = input_m.clone()
-            loss_m = loss_m & (~missing_flag.unsqueeze(1).expand(B, n_tok))
-            loss_m = loss_m | synth_flag.unsqueeze(1).expand(B, n_tok)
+            def _tok_mask_slice(n_tok: int, D_mod: int,
+                                missing_flag: torch.Tensor, synth_flag: torch.Tensor):
+                """
+                missing/synth 플래그를 (B,) → (B*D,)로 확장 후 (B*D, n_tok) 마스크 생성.
+                """
+                BD = B * D_mod
+                # sample 단위 플래그 → slice 단위로 확장
+                missing_exp = missing_flag.unsqueeze(1).expand(B, D_mod).reshape(BD)
+                synth_exp   = synth_flag.unsqueeze(1).expand(B, D_mod).reshape(BD)
+                valid_exp   = ~missing_exp
 
-            return input_m, loss_m
+                rand = torch.rand((BD, n_tok), device=device)
+                base = (rand < ratio) & valid_exp.unsqueeze(1)
 
-        t1_in,  t1_loss  = _tok_mask(n_t1,  batch["missing_t1"],  synth_full[:, 0])
-        pet_in, pet_loss = _tok_mask(n_pet, batch["missing_pet"], synth_full[:, 1])
+                input_m = base | missing_exp.unsqueeze(1).expand(BD, n_tok)
+                input_m = input_m | synth_exp.unsqueeze(1).expand(BD, n_tok)
+
+                loss_m = input_m.clone()
+                loss_m = loss_m & (~missing_exp.unsqueeze(1).expand(BD, n_tok))
+                loss_m = loss_m | synth_exp.unsqueeze(1).expand(BD, n_tok)
+
+                return input_m, loss_m
+
+            t1_in,  t1_loss  = _tok_mask_slice(n_t1,  D_t1,  batch["missing_t1"],  synth_full[:, 0])
+            pet_in, pet_loss = _tok_mask_slice(n_pet, D_pet, batch["missing_pet"], synth_full[:, 1])
+
+        else:
+            # averaged 모드(기본): mask shape (B, N)
+            def _tok_mask(n_tok: int, missing_flag: torch.Tensor, synth_flag: torch.Tensor):
+                valid_tok = ~missing_flag  # (B,)
+                rand = torch.rand((B, n_tok), device=device)
+                base = (rand < ratio) & valid_tok.unsqueeze(1)
+
+                input_m = base | missing_flag.unsqueeze(1).expand(B, n_tok)
+                input_m = input_m | synth_flag.unsqueeze(1).expand(B, n_tok)
+
+                loss_m = input_m.clone()
+                loss_m = loss_m & (~missing_flag.unsqueeze(1).expand(B, n_tok))
+                loss_m = loss_m | synth_flag.unsqueeze(1).expand(B, n_tok)
+
+                return input_m, loss_m
+
+            t1_in,  t1_loss  = _tok_mask(n_t1,  batch["missing_t1"],  synth_full[:, 0])
+            pet_in, pet_loss = _tok_mask(n_pet, batch["missing_pet"], synth_full[:, 1])
 
         return t1_in, pet_in, t1_loss, pet_loss, synth_full, ratio
 
