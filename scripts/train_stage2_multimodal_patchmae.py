@@ -240,7 +240,7 @@ def parse_args():
     g.add_argument("--pet-col",  type=str, default="pet_path")
     g.add_argument("--snp-col",  type=str, default="snp")
     g.add_argument("--label-col",type=str, default="label")
-    g.add_argument("--snp-pt-path",  type=str, required=True)
+    g.add_argument("--snp-pt-path",  type=str, default=None)
     g.add_argument("--snp-gene-list",type=str, default="",
                    help="임베딩할 gene 목록(콤마 구분). 비우면 pt의 gene_order 전체 사용")
     g.add_argument("--img-size",    type=int, nargs=3, default=None)
@@ -308,6 +308,8 @@ def parse_args():
     g.add_argument("--recon-weight",        type=float, default=1.0)
     g.add_argument("--no-recon",            action="store_true",
                    help="PatchFeatureMAE 비활성 — contrastive (+SupCon)만 학습")
+    g.add_argument("--no-snp", action="store_true",
+                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
     g.add_argument("--snp-contrastive",     action="store_true")
 
     # ── Mask schedule ────────────────────────────────────────────────
@@ -353,9 +355,9 @@ def parse_args():
     g.add_argument("--snp-lstm-hidden-dim", type=int,   default=120)
     g.add_argument("--snp-lstm-num-layers", type=int,   default=1)
     g.add_argument("--snp-lstm-dropout",    type=float, default=0.5)
-    g.add_argument("--snp-lstm-ckpt",       type=str,   required=True)
-    g.add_argument("--snp-dnabert-dir",     type=str,   required=True)
-    g.add_argument("--snp-dnabert-config",  type=str,   required=True)
+    g.add_argument("--snp-lstm-ckpt",       type=str,   default=None)
+    g.add_argument("--snp-dnabert-dir",     type=str,   default=None)
+    g.add_argument("--snp-dnabert-config",  type=str,   default=None)
     g.add_argument("--snp-from-tf",         action="store_true")
     g.add_argument("--snp-freeze-bert",     action="store_true")
 
@@ -393,6 +395,11 @@ def parse_args():
         raise ValueError("--hook-layers에 최소 1개 layer가 필요합니다.")
     if args.target_layer < 1:
         raise ValueError("--target-layer는 1 이상이어야 합니다.")
+
+    if not args.no_snp:
+        for arg_name in ("snp_pt_path", "snp_lstm_ckpt", "snp_dnabert_dir", "snp_dnabert_config"):
+            if getattr(args, arg_name) is None:
+                raise ValueError(f"--{arg_name.replace('_', '-')} is required (or use --no-snp)")
 
     return args
 
@@ -474,10 +481,10 @@ def main():
         apply_pet_transform=args.pet_apply_transform,
     )
 
-    snp_gene_list = _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
+    snp_gene_list = [] if args.no_snp else _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
     num_genes     = len(snp_gene_list)
 
-    tokenizer  = AutoTokenizer.from_pretrained(args.snp_dnabert_dir)
+    tokenizer  = AutoTokenizer.from_pretrained(args.snp_dnabert_dir) if not args.no_snp else None
     collate_fn = build_collate_fn(
         tokenizer,
         max_gene_len=args.snp_max_gene_len,
@@ -490,8 +497,9 @@ def main():
         return MultiModalCSVDataset(
             csv_path=csv_path,
             t1_col=args.t1_col,   pet_col=args.pet_col,
-            snp_col=args.snp_col, label_col=args.label_col,
-            snp_pt_path=args.snp_pt_path,
+            snp_col=None if args.no_snp else args.snp_col,
+            label_col=args.label_col,
+            snp_pt_path=None if args.no_snp else args.snp_pt_path,
             snp_gene_list=snp_gene_list,
             transform=xform,
         )
@@ -570,19 +578,21 @@ def main():
             img_size=args.pet_img_size, patch_size=args.pet_patch_size, in_chans=1,
         )
 
-    snp_enc = TextEncoderDNABERTLSTM(
-        bert_ckpt_dir=args.snp_dnabert_dir,
-        bert_config_path=args.snp_dnabert_config,
-        bert_from_tf=args.snp_from_tf,
-        hidden_dim=args.snp_lstm_hidden_dim,
-        n_layers=args.snp_lstm_num_layers,
-        drop_prob=args.snp_lstm_dropout,
-        out_dim=args.embed_dim,
-        lstm_ckpt_path=args.snp_lstm_ckpt,
-        freeze_bert=args.snp_freeze_bert,
-        gene_chunk_size=args.snp_gene_chunk,
-        num_genes=num_genes,
-    )
+    snp_enc = None
+    if not args.no_snp:
+        snp_enc = TextEncoderDNABERTLSTM(
+            bert_ckpt_dir=args.snp_dnabert_dir,
+            bert_config_path=args.snp_dnabert_config,
+            bert_from_tf=args.snp_from_tf,
+            hidden_dim=args.snp_lstm_hidden_dim,
+            n_layers=args.snp_lstm_num_layers,
+            drop_prob=args.snp_lstm_dropout,
+            out_dim=args.embed_dim,
+            lstm_ckpt_path=args.snp_lstm_ckpt,
+            freeze_bert=args.snp_freeze_bert,
+            gene_chunk_size=args.snp_gene_chunk,
+            num_genes=num_genes,
+        )
 
     if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
         load_pretrained(t1_enc, args.t1_ckpt, strict=False, key=None)
@@ -621,12 +631,13 @@ def main():
                 r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
             )
 
-    freeze_all_params(snp_enc)
-    if "snp" not in frozen_encs:
-        apply_lora_to_bert_layers(
-            snp_enc.model, layers_1based=lora_layers_1based,
-            r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
-        )
+    if snp_enc is not None:
+        freeze_all_params(snp_enc)
+        if "snp" not in frozen_encs:
+            apply_lora_to_bert_layers(
+                snp_enc.model, layers_1based=lora_layers_1based,
+                r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            )
 
     # ── Reconstruction MAE 구성 ──
     patch_mae = None
@@ -740,6 +751,7 @@ def main():
         vis_interval=args.vis_interval,
         writer=writer,
     )
+    mask_helper.use_snp = not args.no_snp
 
     # ── Resume ──
     start_epoch = 0

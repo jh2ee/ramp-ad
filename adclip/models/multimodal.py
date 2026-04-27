@@ -26,10 +26,10 @@ class MultiModalStage2Model(nn.Module):
         self,
         t1_encoder: ImageEncoderDistanceLoss3D,
         pet_encoder: ImageEncoderBioMedCLIP2D,
-        snp_encoder: TextEncoderDNABERTLSTM,
-        hook_layers: List[int],
-        proj_dim: int,
-        temperature: float,
+        snp_encoder=None,
+        hook_layers: List[int] = [6, 9, 12],
+        proj_dim: int = 256,
+        temperature: float = 0.07,
         latent_mae: Optional[LatentMAE] = None,
         patch_feature_mae: Optional[PatchFeatureMAE] = None,
         raw_pixel_mae: Optional[RawPixelMAE] = None,
@@ -41,14 +41,16 @@ class MultiModalStage2Model(nn.Module):
         super().__init__()
         self.t1_encoder = t1_encoder
         self.pet_encoder = pet_encoder
-        self.snp_encoder = snp_encoder
+        self.snp_encoder = snp_encoder  # None when --no-snp
+        self.use_snp = snp_encoder is not None
 
         self.hook_layers = list(hook_layers)
         self.temperature = temperature
-        self.snp_contrastive = snp_contrastive
+        self.snp_contrastive = snp_contrastive and self.use_snp
+        self.num_modalities = 3 if self.use_snp else 2
 
         contrastive_mods = ["t1", "pet"]
-        if snp_contrastive:
+        if self.snp_contrastive:
             contrastive_mods.append("snp")
         self.proj = nn.ModuleDict({
             mod: ProjectionHead(in_dim=embed_dim, out_dim=proj_dim)
@@ -101,8 +103,11 @@ class MultiModalStage2Model(nn.Module):
         pet_out = self.pet_encoder(batch["pet"], return_layers=self.hook_layers,
                                     return_patch_at=return_patch_at,
                                     return_slices=return_slices)
-        snp_out = self.snp_encoder(batch["snp_input_ids"], batch["snp_attention_mask"],
-                                    return_layers=self.hook_layers)
+        snp_out = (
+            self.snp_encoder(batch["snp_input_ids"], batch["snp_attention_mask"],
+                             return_layers=self.hook_layers)
+            if self.use_snp else None
+        )
 
         feats = {}
         for i, L in enumerate(self.hook_layers):
@@ -115,8 +120,10 @@ class MultiModalStage2Model(nn.Module):
         idx_last = len(self.hook_layers) - 1
         t1_cls12 = t1_out.cls_feats[idx_last]
         pet_cls12 = pet_out.cls_feats[idx_last]
-        snp_cls12 = snp_out.cls_feats[idx_last]
-        cls_tokens = torch.stack([t1_cls12, pet_cls12, snp_cls12], dim=1)  # (B,3,D)
+        cls_list = [t1_cls12, pet_cls12]
+        if self.use_snp:
+            cls_list.append(snp_out.cls_feats[idx_last])
+        cls_tokens = torch.stack(cls_list, dim=1)  # (B, 2or3, D)
 
         # ── RawPixelMAE 분기 (recon_branch="raw") ─────────────────────
         # 항상 per-slice 처리. raw pixel patch를 target으로 사용.
@@ -160,10 +167,12 @@ class MultiModalStage2Model(nn.Module):
             t1_target = t1_target.detach()
             pet_target = pet_target.detach()
 
-            # SNP conditioning: (B, D) → (B*D_mod, D)
-            snp_cls = snp_out.cls_feats[idx_last]
-            snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
-            snp_pet = snp_cls.unsqueeze(1).expand(B, D_pet, -1).reshape(B * D_pet, -1)
+            # SNP conditioning: (B, D) → (B*D_mod, D) (only when SNP available)
+            snp_t1 = snp_pet = None
+            if self.use_snp:
+                snp_cls = snp_out.cls_feats[idx_last]
+                snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
+                snp_pet = snp_cls.unsqueeze(1).expand(B, D_pet, -1).reshape(B * D_pet, -1)
 
             t1_pred = self.raw_pixel_mae._decode_one(
                 t1_input, t1_mask_used, self.raw_pixel_mae.t1_decoder, snp_t1,
@@ -221,13 +230,14 @@ class MultiModalStage2Model(nn.Module):
                 pet_target   = pet_out.patch_hidden[:, 1:, :]
                 pet_mask_used = pet_token_mask
 
-            snp_cls = snp_out.cls_feats[idx_last]  # (B, D) SNP conditioning
+            snp_cls = snp_out.cls_feats[idx_last] if self.use_snp else None
 
             if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
                 # D_t1 ≠ D_pet 가능 → _decode_one을 모달리티별 개별 호출
-                # SNP: (B, D) → (B*D_mod, D) 확장
-                snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
-                snp_pet = snp_cls.unsqueeze(1).expand(B, D_pet, -1).reshape(B * D_pet, -1)
+                snp_t1 = snp_pet = None
+                if snp_cls is not None:
+                    snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
+                    snp_pet = snp_cls.unsqueeze(1).expand(B, D_pet, -1).reshape(B * D_pet, -1)
                 t1_pred = self.patch_feature_mae._decode_one(
                     t1_input, t1_mask_used, self.patch_feature_mae.t1_decoder, snp_t1,
                 )
@@ -271,16 +281,18 @@ class MultiModalStage2Model(nn.Module):
                     t1_patch  = t1_out.last_hidden[:, 1:, :]
                     pet_patch = pet_out.last_hidden[:, 1:, :]
 
-                snp_seq = snp_out.last_hidden
-                tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)
+                tok_list = [t1_patch, pet_patch]
+                id_list = [
+                    torch.zeros((B, t1_patch.size(1)), dtype=torch.long, device=device),
+                    torch.ones((B, pet_patch.size(1)), dtype=torch.long, device=device),
+                ]
+                if self.use_snp:
+                    tok_list.append(snp_out.last_hidden)
+                    id_list.append(torch.full((B, snp_out.last_hidden.size(1)), 2, dtype=torch.long, device=device))
 
-                n_t1  = t1_patch.size(1)
-                n_pet = pet_patch.size(1)
-                mod_ids = torch.cat([
-                    torch.zeros((B, n_t1), dtype=torch.long, device=device),
-                    torch.ones((B, n_pet), dtype=torch.long, device=device),
-                    torch.full((B, snp_seq.size(1)), 2, dtype=torch.long, device=device),
-                ], dim=1)
+                tokens = torch.cat(tok_list, dim=1)
+                mod_ids = torch.cat(id_list, dim=1)
+                n_t1, n_pet = t1_patch.size(1), pet_patch.size(1)
 
                 mae_pred = self.cross_modal_mae(
                     tokens=tokens, mask=patch_mask, mod_ids=mod_ids,
@@ -306,32 +318,26 @@ class MultiModalStage2Model(nn.Module):
             device = t1_out.last_hidden.device
 
             if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
-                # (B*D, N, 768) → reshape → (B, D*N, 768): slice를 token 차원에 누적
                 D_t1  = t1_out.num_slices
                 D_pet = pet_out.num_slices
                 t1_patch  = t1_out.last_hidden_slices.reshape(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
                 pet_patch = pet_out.last_hidden_slices.reshape(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
             else:
-                # averaged (B, N, 768)
                 t1_patch  = t1_out.last_hidden[:, 1:, :]
                 pet_patch = pet_out.last_hidden[:, 1:, :]
 
-            # SNP: (B, G, D) — slice 없음, 그대로 사용
-            snp_seq = snp_out.last_hidden
+            tok_list = [t1_patch, pet_patch]
+            id_list = [
+                torch.zeros((B, t1_patch.size(1)), dtype=torch.long, device=device),
+                torch.ones((B, pet_patch.size(1)), dtype=torch.long, device=device),
+            ]
+            if self.use_snp:
+                snp_seq = snp_out.last_hidden
+                tok_list.append(snp_seq)
+                id_list.append(torch.full((B, snp_seq.size(1)), 2, dtype=torch.long, device=device))
 
-            tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)  # (B, T, D)
-
-            n_t1 = t1_patch.size(1)
-            n_pet = pet_patch.size(1)
-            n_snp = snp_seq.size(1)
-            mod_ids = torch.cat(
-                [
-                    torch.zeros((B, n_t1), dtype=torch.long, device=device),
-                    torch.ones((B, n_pet), dtype=torch.long, device=device),
-                    torch.full((B, n_snp), 2, dtype=torch.long, device=device),
-                ],
-                dim=1,
-            )  # (B, T)
+            tokens = torch.cat(tok_list, dim=1)
+            mod_ids = torch.cat(id_list, dim=1)
 
             mae_pred = self.latent_mae(tokens=tokens, mask=patch_mask, mod_ids=mod_ids)  # (B, T, D)
             return feats, tokens, mae_pred

@@ -142,25 +142,21 @@ class Stage2Trainer(BaseTrainer):
 
     def _pick_synth_full(self, real_missing: torch.Tensor, epoch: int) -> torch.Tensor:
         """
-        real_missing: (B,3) True=실제 누락
-        반환: synth_full (B,3) True=존재 모달을 full masking(복원 loss 포함)
-
-        정책:
-          - synth_missing_warmup_epochs 이전에는 synthetic full masking 없음
-          - 이후에도 real full-modality sample에만 적용
+        real_missing: (B, M) True=실제 누락 (M=2 or 3)
+        반환: synth_full (B, M)
         """
-        B = real_missing.size(0)
+        B, M = real_missing.shape
         device = real_missing.device
-        synth_full = torch.zeros((B, 3), dtype=torch.bool, device=device)
+        synth_full = torch.zeros((B, M), dtype=torch.bool, device=device)
         if epoch < self.synth_missing_warmup_epochs or self.synth_missing_prob <= 0.0:
             return synth_full
 
-        full_real = (~real_missing).all(dim=1)  # (B,)
+        full_real = (~real_missing).all(dim=1)
         if not bool(full_real.any()):
             return synth_full
 
         do = (torch.rand((B,), device=device) < self.synth_missing_prob) & full_real
-        choice = torch.randint(0, 3, size=(B,), device=device)
+        choice = torch.randint(0, M, size=(B,), device=device)
         rows = torch.nonzero(do, as_tuple=False).flatten()
         if rows.numel() > 0:
             synth_full[rows, choice[rows]] = True
@@ -186,39 +182,36 @@ class Stage2Trainer(BaseTrainer):
     def _build_cls_masks(self, batch: Dict[str, torch.Tensor], epoch: int, D: int):
         """
         반환:
-          - input_mask: (B,3,D)  True=MAE 입력에서 mask 처리
-          - loss_mask:  (B,3,D)  True=복원 loss 계산 포함
-          - synth_full: (B,3)    True=해당 모달을 full masking(존재 모달을 가린 것)
+          - input_mask: (B,M,D)  True=MAE 입력에서 mask 처리 (M=2 or 3)
+          - loss_mask:  (B,M,D)  True=복원 loss 계산 포함
+          - synth_full: (B,M)    True=해당 모달을 full masking(존재 모달을 가린 것)
         """
         B = batch["t1"].size(0)
         device = batch["t1"].device
+        use_snp = getattr(self, "use_snp", True)
 
         # real missing 플래그(모달 토큰 단위)
-        real_missing = torch.stack([batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1)  # (B,3)
+        missing_list = [batch["missing_t1"], batch["missing_pet"]]
+        if use_snp:
+            missing_list.append(batch["missing_snp"])
+        real_missing = torch.stack(missing_list, dim=1)  # (B, M)
 
         # -------- CLS는 항상 dimension-wise masking (ratio 적용) --------
+        M = real_missing.size(1)  # 2 or 3
         ratio = self._mask_ratio(epoch)
-        rand = torch.rand((B, 3, D), device=device)
-        input_mask = rand < ratio  # (B,3,D)
+        rand = torch.rand((B, M, D), device=device)
+        input_mask = rand < ratio
 
-        # real missing은 full mask로 취급(입력 마스킹)
-        input_mask = input_mask | real_missing.unsqueeze(-1).expand(B,3,D)
+        input_mask = input_mask | real_missing.unsqueeze(-1).expand(B, M, D)
 
         # -------- synth full masking (synth_missing_warmup 이후) --------
         synth_full = self._pick_synth_full(real_missing, epoch)
-
-        # 입력 mask에 synth full 반영(선택 모달은 전 dim 마스크)
-        input_mask = input_mask | synth_full.unsqueeze(-1).expand(B, 3, D)
+        input_mask = input_mask | synth_full.unsqueeze(-1).expand(B, M, D)
 
         # -------- loss mask 구성 --------
-        # 기본: "마스크된 dim"만 복원 loss 계산
         loss_mask = input_mask.clone()
-
-        # real missing은 loss에서 제외(전 dim False)
-        loss_mask = loss_mask & (~real_missing.unsqueeze(-1).expand(B,3,D))
-
-        # synth full masking은 "존재 모달을 full mask"한 것이므로 loss 포함(전 dim True)
-        loss_mask = loss_mask | synth_full.unsqueeze(-1).expand(B,3,D)
+        loss_mask = loss_mask & (~real_missing.unsqueeze(-1).expand(B, M, D))
+        loss_mask = loss_mask | synth_full.unsqueeze(-1).expand(B, M, D)
 
         return input_mask, loss_mask, synth_full, ratio
 
@@ -454,10 +447,19 @@ class Stage2Trainer(BaseTrainer):
         # patch mode에서 n_t1/n_pet는 첫 배치에서 확정
         _n_t1 = _n_pet = None
 
+        use_snp = getattr(self, "use_snp", True)
+
         for step, batch in enumerate(loader):
             for k, v in batch.items():
                 if torch.is_tensor(v):
                     batch[k] = v.to(self.device)
+
+            # --no-snp: inject dummy SNP fields so mask/synth logic works unchanged
+            if not use_snp:
+                B = batch["t1"].size(0)
+                batch.setdefault("missing_snp", torch.zeros(B, dtype=torch.bool, device=self.device))
+                batch.setdefault("snp_input_ids", torch.zeros(B, 0, dtype=torch.long, device=self.device))
+                batch.setdefault("snp_attention_mask", torch.zeros(B, 0, dtype=torch.long, device=self.device))
 
             if self.use_recon:
                 _rb = getattr(self, "recon_branch", "cls")
@@ -468,7 +470,7 @@ class Stage2Trainer(BaseTrainer):
                 elif _rb == "patch":
                     patch_input_mask, patch_loss_mask, synth_full, ratio = self._build_patch_masks(model, batch, epoch, D)
                     B = batch["t1"].size(0)
-                    dummy_cls_mask = batch["t1"].new_zeros((B, 3, D), dtype=torch.bool)
+                    dummy_cls_mask = batch["t1"].new_zeros((B, 2 if not use_snp else 3, D), dtype=torch.bool)
                     input_mask = patch_input_mask
                     loss_mask = patch_loss_mask
                     recon_branch = "patch"
@@ -479,7 +481,7 @@ class Stage2Trainer(BaseTrainer):
                     patch_input_mask, patch_loss_mask, synth_full, ratio, _n_t1, _n_pet = \
                         self._build_slice_masks(model, batch, epoch, D)
                     B = batch["t1"].size(0)
-                    dummy_cls_mask = batch["t1"].new_zeros((B, 3, D), dtype=torch.bool)
+                    dummy_cls_mask = batch["t1"].new_zeros((B, 2 if not use_snp else 3, D), dtype=torch.bool)
                     input_mask = patch_input_mask
                     loss_mask = patch_loss_mask
                     recon_branch = "slice"

@@ -169,9 +169,10 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
                                return_slices=return_slices)
     pet_out = model.pet_encoder(batch["pet"], return_layers=model.hook_layers,
                                  return_slices=return_slices)
-    snp_out = model.snp_encoder(
-        batch["snp_input_ids"], batch["snp_attention_mask"],
-        return_layers=model.hook_layers,
+    snp_out = (
+        model.snp_encoder(batch["snp_input_ids"], batch["snp_attention_mask"],
+                          return_layers=model.hook_layers)
+        if model.use_snp else None
     )
 
     # ── contrastive projection features ──
@@ -184,10 +185,10 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
 
     # ── CLS tokens (항상 생성) ──
     idx_last = len(model.hook_layers) - 1
-    cls_tokens = torch.stack(
-        [t1_out.cls_feats[idx_last], pet_out.cls_feats[idx_last], snp_out.cls_feats[idx_last]],
-        dim=1,
-    )  # (B, 3, D)
+    cls_list = [t1_out.cls_feats[idx_last], pet_out.cls_feats[idx_last]]
+    if model.use_snp:
+        cls_list.append(snp_out.cls_feats[idx_last])
+    cls_tokens = torch.stack(cls_list, dim=1)  # (B, 2or3, D)
 
     # ── MAE reconstruction ──
     # mask가 모두 None이면 MAE 건너뜀 (evaluate 시 clean feature만 필요)
@@ -210,15 +211,17 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
             t1_patch  = t1_out.last_hidden[:, 1:, :]
             pet_patch = pet_out.last_hidden[:, 1:, :]
 
-        snp_seq = snp_out.last_hidden
-        recon_tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)
-
-        n_t1, n_pet, n_snp = t1_patch.size(1), pet_patch.size(1), snp_seq.size(1)
-        mod_ids = torch.cat([
-            torch.zeros((B, n_t1), dtype=torch.long, device=device),
-            torch.ones((B, n_pet), dtype=torch.long, device=device),
-            torch.full((B, n_snp), 2, dtype=torch.long, device=device),
-        ], dim=1)
+        tok_list = [t1_patch, pet_patch]
+        id_list = [
+            torch.zeros((B, t1_patch.size(1)), dtype=torch.long, device=device),
+            torch.ones((B, pet_patch.size(1)), dtype=torch.long, device=device),
+        ]
+        if model.use_snp:
+            snp_seq = snp_out.last_hidden
+            tok_list.append(snp_seq)
+            id_list.append(torch.full((B, snp_seq.size(1)), 2, dtype=torch.long, device=device))
+        recon_tokens = torch.cat(tok_list, dim=1)
+        mod_ids = torch.cat(id_list, dim=1)
 
         mae_pred = model.latent_mae(tokens=recon_tokens, mask=patch_mask, mod_ids=mod_ids)
         return feats, cls_tokens, recon_tokens, mae_pred
@@ -232,15 +235,16 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
 # Classification Helpers
 # ═══════════════════════════════════════════════════════════════════
 
-def classify_encoder_cls(classifier, cls_tokens, batch):
-    """Option A: encoder CLS (B,3,D) → VarLenTransformerClassifier → logits."""
-    valid_mask = ~torch.stack(
-        [batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1,
-    )  # (B, 3) True = present
+def classify_encoder_cls(classifier, cls_tokens, batch, use_snp=True):
+    """Option A: encoder CLS (B, M, D) → VarLenTransformerClassifier → logits."""
+    missing_list = [batch["missing_t1"], batch["missing_pet"]]
+    if use_snp:
+        missing_list.append(batch["missing_snp"])
+    valid_mask = ~torch.stack(missing_list, dim=1)
     return classifier(cls_tokens, valid_mask)
 
 
-def classify_mae_encoder(classifier, cls_tokens, mae, batch):
+def classify_mae_encoder(classifier, cls_tokens, mae, batch, use_snp=True):
     """Option B: CLS → MAE encoder (unmasked) → valid-modality mean pool → MLP → logits."""
     B, M, D = cls_tokens.shape
     device = cls_tokens.device
@@ -248,20 +252,20 @@ def classify_mae_encoder(classifier, cls_tokens, mae, batch):
     mod_ids = torch.arange(M, device=device).unsqueeze(0).expand(B, M)
     x = cls_tokens + mae.mod_embed(mod_ids)
 
-    # missing modality 토큰을 mask_embed로 치환
-    real_missing = torch.stack(
-        [batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1,
-    ).unsqueeze(-1).expand(B, M, D)  # (B, 3, D)
+    missing_list = [batch["missing_t1"], batch["missing_pet"]]
+    if use_snp:
+        missing_list.append(batch["missing_snp"])
+    real_missing = torch.stack(missing_list, dim=1).unsqueeze(-1).expand(B, M, D)
     x = torch.where(real_missing, mae.mask_embed.expand(B, M, D), x)
 
-    enc_hidden = mae.encoder(x)  # (B, 3, D)
+    enc_hidden = mae.encoder(x)
 
-    # valid modality만 mean pool
     valid_float = (~torch.stack(
-        [batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1,
-    )).float().unsqueeze(-1)  # (B, 3, 1)
-    denom = valid_float.sum(dim=1).clamp(min=1e-6)  # (B, 1)
-    feat = (enc_hidden * valid_float).sum(dim=1) / denom  # (B, D)
+        [batch["missing_t1"], batch["missing_pet"]] + ([batch["missing_snp"]] if use_snp else []),
+        dim=1,
+    )).float().unsqueeze(-1)
+    denom = valid_float.sum(dim=1).clamp(min=1e-6)
+    feat = (enc_hidden * valid_float).sum(dim=1) / denom
 
     return classifier(feat)
 
@@ -288,9 +292,9 @@ def evaluate(model, classifier, cls_position, loader, criterion, device, amp):
             feats, cls_tokens, _, _ = supervised_forward(model, batch)
 
             if cls_position == "encoder_cls":
-                logits = classify_encoder_cls(classifier, cls_tokens, batch)
+                logits = classify_encoder_cls(classifier, cls_tokens, batch, use_snp=model.use_snp)
             else:
-                logits = classify_mae_encoder(classifier, cls_tokens, model.latent_mae, batch)
+                logits = classify_mae_encoder(classifier, cls_tokens, model.latent_mae, batch, use_snp=model.use_snp)
 
             y = batch["label"].float().unsqueeze(1)
             loss = criterion(logits, y)
@@ -337,7 +341,7 @@ def parse_args():
     g.add_argument("--pet-col", type=str, default="pet_path")
     g.add_argument("--snp-col", type=str, default="snp")
     g.add_argument("--label-col", type=str, default="label")
-    g.add_argument("--snp-pt-path", type=str, required=True)
+    g.add_argument("--snp-pt-path", type=str, default=None)
     g.add_argument("--snp-gene-list", type=str, default="",
                    help="임베딩할 gene 이름 목록(콤마 구분). 비우면 pt의 gene_order 전체 사용")
 
@@ -404,6 +408,8 @@ def parse_args():
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
                    help="LatentMAE를 생성하지 않고 contrastive + classification만 사용")
+    g.add_argument("--no-snp", action="store_true",
+                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
 
     # mask schedule
     g.add_argument("--mask-start", type=float, default=0.50)
@@ -441,9 +447,9 @@ def parse_args():
     g.add_argument("--snp-lstm-hidden-dim", type=int, default=120)
     g.add_argument("--snp-lstm-num-layers", type=int, default=1)
     g.add_argument("--snp-lstm-dropout", type=float, default=0.5)
-    g.add_argument("--snp-lstm-ckpt", type=str, required=True)
-    g.add_argument("--snp-dnabert-dir", type=str, required=True)
-    g.add_argument("--snp-dnabert-config", type=str, required=True)
+    g.add_argument("--snp-lstm-ckpt", type=str, default=None)
+    g.add_argument("--snp-dnabert-dir", type=str, default=None)
+    g.add_argument("--snp-dnabert-config", type=str, default=None)
     g.add_argument("--snp-from-tf", action="store_true")
     g.add_argument("--snp-freeze-bert", action="store_true")
 
@@ -520,6 +526,11 @@ def parse_args():
             "--no-recon과 --classifier-position mae_encoder는 호환되지 않습니다. "
             "mae_encoder 위치는 LatentMAE encoder가 필요합니다."
         )
+
+    if not args.no_snp:
+        for arg_name in ("snp_pt_path", "snp_lstm_ckpt", "snp_dnabert_dir", "snp_dnabert_config"):
+            if getattr(args, arg_name) is None:
+                raise ValueError(f"--{arg_name.replace('_', '-')} is required (or use --no-snp)")
 
     return args
 
@@ -600,10 +611,10 @@ def main():
         apply_pet_transform=args.pet_apply_transform,
     )
 
-    snp_gene_list = _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
+    snp_gene_list = [] if args.no_snp else _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
     num_genes = len(snp_gene_list)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.snp_dnabert_dir)
+    tokenizer = AutoTokenizer.from_pretrained(args.snp_dnabert_dir) if not args.no_snp else None
     collate_fn = build_collate_fn(
         tokenizer,
         max_gene_len=args.snp_max_gene_len,
@@ -616,8 +627,9 @@ def main():
         return MultiModalCSVDataset(
             csv_path=csv_path,
             t1_col=args.t1_col, pet_col=args.pet_col,
-            snp_col=args.snp_col, label_col=args.label_col,
-            snp_pt_path=args.snp_pt_path,
+            snp_col=None if args.no_snp else args.snp_col,
+            label_col=args.label_col,
+            snp_pt_path=None if args.no_snp else args.snp_pt_path,
             snp_gene_list=snp_gene_list,
             transform=xform,
         )
@@ -692,19 +704,21 @@ def main():
             img_size=args.pet_img_size, patch_size=args.pet_patch_size, in_chans=1,
         )
 
-    snp_enc = TextEncoderDNABERTLSTM(
-        bert_ckpt_dir=args.snp_dnabert_dir,
-        bert_config_path=args.snp_dnabert_config,
-        bert_from_tf=args.snp_from_tf,
-        hidden_dim=args.snp_lstm_hidden_dim,
-        n_layers=args.snp_lstm_num_layers,
-        drop_prob=args.snp_lstm_dropout,
-        out_dim=args.embed_dim,
-        lstm_ckpt_path=args.snp_lstm_ckpt,
-        freeze_bert=args.snp_freeze_bert,
-        gene_chunk_size=args.snp_gene_chunk,
-        num_genes=num_genes,
-    )
+    snp_enc = None
+    if not args.no_snp:
+        snp_enc = TextEncoderDNABERTLSTM(
+            bert_ckpt_dir=args.snp_dnabert_dir,
+            bert_config_path=args.snp_dnabert_config,
+            bert_from_tf=args.snp_from_tf,
+            hidden_dim=args.snp_lstm_hidden_dim,
+            n_layers=args.snp_lstm_num_layers,
+            drop_prob=args.snp_lstm_dropout,
+            out_dim=args.embed_dim,
+            lstm_ckpt_path=args.snp_lstm_ckpt,
+            freeze_bert=args.snp_freeze_bert,
+            gene_chunk_size=args.snp_gene_chunk,
+            num_genes=num_genes,
+        )
 
     # pretrained 로드 (biomedclip2d/dinov2_2d는 ctor에서 ckpt를 로드하므로 건너뜀)
     if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
@@ -745,12 +759,13 @@ def main():
                 r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
             )
 
-    freeze_all_params(snp_enc)
-    if "snp" not in frozen_encs:
-        apply_lora_to_bert_layers(
-            snp_enc.model, layers_1based=lora_layers_1based,
-            r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
-        )
+    if snp_enc is not None:
+        freeze_all_params(snp_enc)
+        if "snp" not in frozen_encs:
+            apply_lora_to_bert_layers(
+                snp_enc.model, layers_1based=lora_layers_1based,
+                r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            )
 
     latent_mae = None
     raw_pixel_mae = None
@@ -864,6 +879,7 @@ def main():
         vis_interval=args.vis_interval,
         writer=writer,
     )
+    mask_helper.use_snp = not args.no_snp
 
     # ─────────────────────────────────────────
     # Resume
@@ -955,6 +971,12 @@ def main():
 
             B = batch["t1"].size(0)
 
+            # --no-snp: dummy SNP fields 주입
+            if args.no_snp:
+                batch.setdefault("missing_snp", torch.zeros(B, dtype=torch.bool, device=device))
+                batch.setdefault("snp_input_ids", torch.zeros(B, 0, dtype=torch.long, device=device))
+                batch.setdefault("snp_attention_mask", torch.zeros(B, 0, dtype=torch.long, device=device))
+
             # ── mask 생성 ──
             if use_recon:
                 if recon_branch == "raw":
@@ -1040,10 +1062,11 @@ def main():
 
                 # ── Classification loss ──
                 if args.classifier_position == "encoder_cls":
-                    logits = classify_encoder_cls(classifier, cls_tokens, batch)
+                    logits = classify_encoder_cls(classifier, cls_tokens, batch, use_snp=model.use_snp)
                 else:
                     logits = classify_mae_encoder(
                         classifier, cls_tokens, model.latent_mae, batch,
+                        use_snp=model.use_snp,
                     )
 
                 y = batch["label"].float().unsqueeze(1).to(device)

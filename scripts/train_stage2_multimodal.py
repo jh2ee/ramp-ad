@@ -38,8 +38,8 @@ def parse_args():
     p.add_argument("--pet-col", type=str, default="pet_path")
     p.add_argument("--snp-col", type=str, default="snp")
     p.add_argument("--label-col", type=str, default="label")
-    p.add_argument("--snp-pt-path", type=str, required=True,
-                   help="subject id 기반 SNP 정보를 담은 .pt 파일 경로")
+    p.add_argument("--snp-pt-path", type=str, default=None,
+                   help="subject id 기반 SNP 정보를 담은 .pt 파일 경로 (--no-snp 시 불필요)")
     p.add_argument("--snp-gene-list", type=str, default="",
                    help="임베딩할 gene 이름 목록(콤마 구분). 비우면 pt의 gene_order 전체 사용")
 
@@ -113,6 +113,8 @@ def parse_args():
                    help="recon loss 가중치. r_loss 스케일이 c_loss보다 크면 0.1~0.5로 낮출 것 (기본: 1.0)")
     p.add_argument("--no-recon", action="store_true",
                    help="LatentMAE reconstruction 모듈을 생성하지 않고 contrastive loss만 사용")
+    p.add_argument("--no-snp", action="store_true",
+                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
 
     # pretrained ckpt / encoder spec
     p.add_argument("--t1-ckpt", type=str, default=None)
@@ -163,12 +165,12 @@ def parse_args():
     p.add_argument("--snp-lstm-hidden-dim", type=int, default=120)
     p.add_argument("--snp-lstm-num-layers", type=int, default=1)
     p.add_argument("--snp-lstm-dropout", type=float, default=0.5)
-    p.add_argument("--snp-lstm-ckpt", type=str, required=True,
-                   help="노트북 SentimentNet LSTM state_dict(.pt) 경로")
-    p.add_argument("--snp-dnabert-dir", type=str, required=True,
-                   help="ipynb의 dir_to_pretrained_model(checkpoint-230000) 경로")
-    p.add_argument("--snp-dnabert-config", type=str, required=True,
-                   help="ipynb의 BertConfig.from_pretrained 경로")
+    p.add_argument("--snp-lstm-ckpt", type=str, default=None,
+                   help="노트북 SentimentNet LSTM state_dict(.pt) 경로 (--no-snp 시 불필요)")
+    p.add_argument("--snp-dnabert-dir", type=str, default=None,
+                   help="ipynb의 dir_to_pretrained_model(checkpoint-230000) 경로 (--no-snp 시 불필요)")
+    p.add_argument("--snp-dnabert-config", type=str, default=None,
+                   help="ipynb의 BertConfig.from_pretrained 경로 (--no-snp 시 불필요)")
     p.add_argument("--snp-from-tf", action="store_true",
                    help="DNABERT 체크포인트가 TF 형식일 때 사용")
     p.add_argument("--snp-freeze-bert", action="store_true",
@@ -218,6 +220,11 @@ def parse_args():
         raise ValueError(
             f"--contrastive-weights 길이({len(args.contrastive_weights)})가 --hook-layers 길이({len(args.hook_layers)})와 다릅니다."
         )
+
+    if not args.no_snp:
+        for arg_name in ("snp_pt_path", "snp_lstm_ckpt", "snp_dnabert_dir", "snp_dnabert_config"):
+            if getattr(args, arg_name) is None:
+                raise ValueError(f"--{arg_name.replace('_', '-')} is required (or use --no-snp)")
 
     return args
 
@@ -289,20 +296,20 @@ def main():
         apply_pet_transform=args.pet_apply_transform,
     )
 
-    snp_gene_list = _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
+    snp_gene_list = [] if args.no_snp else _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
 
     ds = MultiModalCSVDataset(
         csv_path=args.csv,
         t1_col=args.t1_col,
         pet_col=args.pet_col,
-        snp_col=args.snp_col,
+        snp_col=None if args.no_snp else args.snp_col,
         label_col=args.label_col,
-        snp_pt_path=args.snp_pt_path,
+        snp_pt_path=None if args.no_snp else args.snp_pt_path,
         snp_gene_list=snp_gene_list,
         transform=xform,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(args.snp_dnabert_dir)
+    tokenizer = AutoTokenizer.from_pretrained(args.snp_dnabert_dir) if not args.no_snp else None
     collate_fn = build_collate_fn(
         tokenizer,
         max_gene_len=args.snp_max_gene_len,
@@ -385,19 +392,21 @@ def main():
             in_chans=1,
         )
 
-    snp_enc = TextEncoderDNABERTLSTM(
-        bert_ckpt_dir=args.snp_dnabert_dir,
-        bert_config_path=args.snp_dnabert_config,
-        bert_from_tf=args.snp_from_tf,
-        hidden_dim=args.snp_lstm_hidden_dim,
-        n_layers=args.snp_lstm_num_layers,
-        drop_prob=args.snp_lstm_dropout,
-        out_dim=args.embed_dim,
-        lstm_ckpt_path=args.snp_lstm_ckpt,
-        freeze_bert=args.snp_freeze_bert,
-        gene_chunk_size=args.snp_gene_chunk,
-        num_genes=len(snp_gene_list),
-    )
+    snp_enc = None
+    if not args.no_snp:
+        snp_enc = TextEncoderDNABERTLSTM(
+            bert_ckpt_dir=args.snp_dnabert_dir,
+            bert_config_path=args.snp_dnabert_config,
+            bert_from_tf=args.snp_from_tf,
+            hidden_dim=args.snp_lstm_hidden_dim,
+            n_layers=args.snp_lstm_num_layers,
+            drop_prob=args.snp_lstm_dropout,
+            out_dim=args.embed_dim,
+            lstm_ckpt_path=args.snp_lstm_ckpt,
+            freeze_bert=args.snp_freeze_bert,
+            gene_chunk_size=args.snp_gene_chunk,
+            num_genes=len(snp_gene_list),
+        )
 
     # pretrained 로드 (biomedclip2d/dinov2_2d는 ctor에서 ckpt를 로드하므로 건너뜀)
     if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
@@ -433,16 +442,17 @@ def main():
         if "pet" not in frozen_encs:
             replace_linear_with_lora(pet_enc.vit.blocks[idx], r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout)
 
-    # SNP(DNABERT): backbone freeze 후 LoRA 삽입 (--freeze-encoder snp 이면 생략)
-    freeze_all_params(snp_enc)
-    if "snp" not in frozen_encs:
-        apply_lora_to_bert_layers(
-            snp_enc.model,
-            layers_1based=lora_layers_1based,
-            r=args.lora_r,
-            alpha=args.lora_alpha,
-            dropout=args.lora_dropout,
-        )
+    # SNP(DNABERT): backbone freeze 후 LoRA 삽입 (--no-snp or --freeze-encoder snp 이면 생략)
+    if snp_enc is not None:
+        freeze_all_params(snp_enc)
+        if "snp" not in frozen_encs:
+            apply_lora_to_bert_layers(
+                snp_enc.model,
+                layers_1based=lora_layers_1based,
+                r=args.lora_r,
+                alpha=args.lora_alpha,
+                dropout=args.lora_dropout,
+            )
 
     latent_mae = None
     raw_pixel_mae = None
@@ -522,6 +532,7 @@ def main():
         vis_interval=args.vis_interval,
         writer=writer,
     )
+    trainer.use_snp = not args.no_snp
 
     # --------- Resume ----------
     start_epoch = 0

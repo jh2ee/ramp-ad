@@ -4,11 +4,11 @@
 Stage 3: Downstream Classification Finetuning
 
 세 가지 분류 방법:
-  1. mae_encoder  — Latent MAE encoder 출력 → mean pool → MLP classifier
-  2. cls_mean     — 각 modality encoder CLS token → valid token mean pooling → MLP classifier
-                    (missing modality 가변 처리: 1~3개 token 모두 대응)
-  3. transformer  — 각 modality encoder CLS token → 소형 Transformer encoder
-                    (missing modality는 key_padding_mask로 제외) → mean pool → Linear
+  1. mae_encoder   — Latent MAE encoder 출력 → mean pool → MLP classifier
+  2. cls_mean      — 각 modality encoder CLS token → valid token mean pooling → MLP classifier
+                     (missing modality 가변 처리: 1~3개 token 모두 대응)
+  3. transformer   — 각 modality encoder CLS token → 소형 Transformer encoder
+                     (missing modality는 key_padding_mask로 제외) → mean pool → Linear
 
 --unfreeze 옵션으로 학습 파라미터 제어 (조합 가능):
   (미지정)  : backbone 전체 freeze, MLP head만 학습 (linear probing)
@@ -112,21 +112,36 @@ def _unfreeze_mae_encoder(mae: LatentMAE):
 # Classifier 정의
 # ---------------------------------------------------------------------------
 class MLPClassifier(nn.Module):
-    """Classifier head. hidden_dim=0이면 Linear(in_dim→num_classes) 단층 (linear probing)."""
-    def __init__(self, in_dim: int, hidden_dim: int, num_classes: int, drop: float = 0.1):
+    """Classifier head.
+
+    hidden_dims:
+      - int 0       → Linear(in_dim → num_classes) 단층 (linear probing)
+      - int N       → Linear → GELU → Dropout → Linear (기존 호환)
+      - list [a, b] → Linear(in_dim→a) → LN → GELU → Drop → Linear(a→b) → LN → GELU → Drop → Linear(b→out)
+    """
+    def __init__(self, in_dim: int, hidden_dims, num_classes: int, drop: float = 0.1):
         super().__init__()
-        if hidden_dim == 0:
+        # int → list 변환 (하위 호환)
+        if isinstance(hidden_dims, int):
+            hidden_dims = [hidden_dims] if hidden_dims > 0 else []
+
+        if len(hidden_dims) == 0:
             self.net = nn.Linear(in_dim, num_classes)
         else:
-            self.net = nn.Sequential(
-                nn.Linear(in_dim, hidden_dim),
-                nn.GELU(),
-                nn.Dropout(drop),
-                nn.Linear(hidden_dim, num_classes),
-            )
+            layers = []
+            prev = in_dim
+            for h in hidden_dims:
+                layers.append(nn.Linear(prev, h))
+                layers.append(nn.LayerNorm(h))
+                layers.append(nn.GELU())
+                layers.append(nn.Dropout(drop))
+                prev = h
+            layers.append(nn.Linear(prev, num_classes))
+            self.net = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
+
 
 
 # ---------------------------------------------------------------------------
@@ -137,9 +152,9 @@ class Stage3Model(nn.Module):
     Stage2 모델을 backbone으로 사용하고 classifier를 붙인 finetuning 모델.
 
     mode:
-      - "mae_encoder":  patch 토큰 → MAE encoder → mean pool → MLP
-      - "cls_mean":     modality encoder CLS → pooling (mean or learnable) → MLP
-      - "transformer":  modality encoder CLS → 소형 Transformer → masked mean pool → Linear
+      - "mae_encoder":   patch 토큰 → MAE encoder → mean pool → MLP
+      - "cls_mean":      modality encoder CLS → pooling (mean or learnable) → MLP
+      - "transformer":   modality encoder CLS → 소형 Transformer → masked mean pool → Linear
 
     unfreeze: set of {"lora", "mae", "enc_lora", "full"} 조합으로 학습 파라미터 제어
       - 빈 set      : backbone 전체 freeze, classifier head만 학습 (linear probing)
@@ -456,8 +471,9 @@ def parse_args():
     g.add_argument("--cls-pool", type=str, default="mean",
                    choices=["mean", "learnable"],
                    help="cls_mean 모드 전용. mean: 단순 평균  |  learnable: modality별 학습 가중치")
-    g.add_argument("--mlp-hidden-dim", type=int, default=256,
-                   help="MLP hidden layer dimension. 0이면 Linear 단층 (linear probing)")
+    g.add_argument("--mlp-hidden-dim", type=int, nargs="+", default=[256],
+                   help="MLP hidden layer dimensions (복수 지정 가능, 점진 축소 권장). "
+                        "예: 256 → 1-hidden, 512 256 → 2-hidden, 0 → linear probing")
     g.add_argument("--mlp-drop",    type=float, default=0.1)
     g.add_argument("--num-classes", type=int,   default=1, help="binary=1")
 
@@ -799,9 +815,13 @@ def main():
             drop=args.tf_cls_drop,
         )
     else:
+        # --mlp-hidden-dim: [0] → linear probing, [256] → 1-hidden, [512, 128] → multi-hidden
+        h_dims = args.mlp_hidden_dim
+        if len(h_dims) == 1 and h_dims[0] == 0:
+            h_dims = []
         classifier = MLPClassifier(
             in_dim=args.embed_dim,
-            hidden_dim=args.mlp_hidden_dim,
+            hidden_dims=h_dims,
             num_classes=args.num_classes,
             drop=args.mlp_drop,
         )
