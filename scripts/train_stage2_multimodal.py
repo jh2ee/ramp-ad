@@ -199,9 +199,10 @@ def parse_args():
         "--recon-branch",
         type=str,
         default="patch",
-        choices=["cls", "patch", "slice"],
+        choices=["cls", "patch", "slice", "raw"],
         help="cls: CLS 3개 dimension-wise 복원. patch: averaged patch+SNP token-wise 복원. "
-             "slice: per-slice(B*D) patch token-wise 복원 (2D encoder 전용, 메모리 D배 증가).",
+             "slice: per-slice(B*D) patch token-wise 복원. "
+             "raw: per-slice raw pixel patch 복원 (2D encoder 전용).",
     )
 
     args = p.parse_args()
@@ -443,14 +444,34 @@ def main():
             dropout=args.lora_dropout,
         )
 
-    latent_mae = None if args.no_recon else LatentMAE(
-        dim=args.embed_dim,
-        enc_depth=args.mae_enc_depth or args.mae_depth,
-        dec_depth=args.mae_dec_depth or args.mae_depth,
-        heads=args.mae_heads,
-    )
-    if args.no_recon:
-        logger.info("--no-recon 모드: LatentMAE 생성 생략, contrastive loss만 사용")
+    latent_mae = None
+    raw_pixel_mae = None
+    if not args.no_recon:
+        if args.recon_branch == "raw":
+            from adclip.models.raw_pixel_mae import RawPixelMAE
+            def _get_2d_ps(enc):
+                if hasattr(enc, 'vit') and hasattr(enc.vit, 'patch_embed'):
+                    ps = enc.vit.patch_embed.patch_size
+                    return ps[0] if isinstance(ps, (tuple, list)) else int(ps)
+                if hasattr(enc, 'patch_size_2d'):
+                    return int(enc.patch_size_2d)
+                raise ValueError(f"Cannot determine 2D patch size from {type(enc).__name__}")
+            raw_pixel_mae = RawPixelMAE(
+                dim=args.embed_dim,
+                t1_patch_size=_get_2d_ps(t1_enc),
+                pet_patch_size=_get_2d_ps(pet_enc),
+                in_chans=1,
+            )
+            logger.info(f"RawPixelMAE 생성 (raw pixel reconstruction)")
+        else:
+            latent_mae = LatentMAE(
+                dim=args.embed_dim,
+                enc_depth=args.mae_enc_depth or args.mae_depth,
+                dec_depth=args.mae_dec_depth or args.mae_depth,
+                heads=args.mae_heads,
+            )
+    else:
+        logger.info("--no-recon 모드: reconstruction 없이 contrastive loss만 사용")
 
     model = MultiModalStage2Model(
         t1_encoder=t1_enc,
@@ -460,6 +481,7 @@ def main():
         proj_dim=args.proj_dim,
         temperature=args.temperature,
         latent_mae=latent_mae,
+        raw_pixel_mae=raw_pixel_mae,
         snp_contrastive=args.snp_contrastive,
     ).to(device)
 

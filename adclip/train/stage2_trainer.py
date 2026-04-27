@@ -22,6 +22,26 @@ def dimwise_recon_loss(pred: torch.Tensor, target: torch.Tensor, loss_mask: torc
     return diff.sum() / denom
 
 
+def patch_feature_recon_loss(
+    pred:      torch.Tensor,
+    target:    torch.Tensor,
+    loss_mask: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Masked patch reconstruction loss (element-wise MSE).
+    PatchFeatureMAE / RawPixelMAE 공용.
+
+    pred/target: (B, N, D)
+    loss_mask:   (B, N) bool — True = loss 계산 위치
+    """
+    if not loss_mask.any():
+        return pred.sum() * 0.0
+    mask = loss_mask.unsqueeze(-1).float()
+    diff = (pred - target) ** 2 * mask
+    denom = (loss_mask.float().sum() * pred.size(-1)).clamp(min=1.0)
+    return diff.sum() / denom
+
+
 class Stage2Trainer(BaseTrainer):
     """
     업데이트 포인트:
@@ -349,6 +369,52 @@ class Stage2Trainer(BaseTrainer):
 
         return input_mask, loss_mask, synth_full, ratio, n_t1_total, n_pet_total
 
+    def _build_raw_token_masks(self, model, batch: Dict[str, torch.Tensor], epoch: int):
+        """
+        Raw pixel reconstruction용 per-slice token masks.
+        PatchMAETrainer._build_token_masks()와 동일 로직 (항상 per-slice).
+
+        반환:
+          t1_input_mask, pet_input_mask, t1_loss_mask, pet_loss_mask, synth_full, ratio
+          - 마스크 shape: (B*D_mod, N_mod) bool
+        """
+        B = batch["t1"].size(0)
+        device = batch["t1"].device
+        ratio = self._mask_ratio(epoch)
+
+        n_t1  = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
+        n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
+
+        D_t1  = batch["t1"].size(2)
+        D_pet = batch["pet"].size(2)
+
+        real_missing = torch.stack(
+            [batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1
+        )
+        synth_full = self._pick_synth_full(real_missing, epoch)
+
+        def _tok_mask_slice(n_tok, D_mod, missing_flag, synth_flag):
+            BD = B * D_mod
+            missing_exp = missing_flag.unsqueeze(1).expand(B, D_mod).reshape(BD)
+            synth_exp   = synth_flag.unsqueeze(1).expand(B, D_mod).reshape(BD)
+            valid_exp   = ~missing_exp
+
+            rand = torch.rand((BD, n_tok), device=device)
+            base = (rand < ratio) & valid_exp.unsqueeze(1)
+
+            input_m = base | missing_exp.unsqueeze(1).expand(BD, n_tok)
+            input_m = input_m | synth_exp.unsqueeze(1).expand(BD, n_tok)
+
+            loss_m = input_m.clone()
+            loss_m = loss_m & (~missing_exp.unsqueeze(1).expand(BD, n_tok))
+            loss_m = loss_m | synth_exp.unsqueeze(1).expand(BD, n_tok)
+            return input_m, loss_m
+
+        t1_in,  t1_loss  = _tok_mask_slice(n_t1,  D_t1,  batch["missing_t1"],  synth_full[:, 0])
+        pet_in, pet_loss = _tok_mask_slice(n_pet, D_pet, batch["missing_pet"], synth_full[:, 1])
+
+        return t1_in, pet_in, t1_loss, pet_loss, synth_full, ratio
+
     def _split_patch_recon_loss(
         self,
         pred: torch.Tensor,
@@ -394,7 +460,12 @@ class Stage2Trainer(BaseTrainer):
                     batch[k] = v.to(self.device)
 
             if self.use_recon:
-                if getattr(self, "recon_branch", "cls") == "patch":
+                _rb = getattr(self, "recon_branch", "cls")
+                if _rb == "raw":
+                    t1_in, pet_in, t1_loss, pet_loss, synth_full, ratio = \
+                        self._build_raw_token_masks(model, batch, epoch)
+                    recon_branch = "raw"
+                elif _rb == "patch":
                     patch_input_mask, patch_loss_mask, synth_full, ratio = self._build_patch_masks(model, batch, epoch, D)
                     B = batch["t1"].size(0)
                     dummy_cls_mask = batch["t1"].new_zeros((B, 3, D), dtype=torch.bool)
@@ -404,7 +475,7 @@ class Stage2Trainer(BaseTrainer):
                     if _n_t1 is None:
                         _n_t1 = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
                         _n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
-                elif getattr(self, "recon_branch", "cls") == "slice":
+                elif _rb == "slice":
                     patch_input_mask, patch_loss_mask, synth_full, ratio, _n_t1, _n_pet = \
                         self._build_slice_masks(model, batch, epoch, D)
                     B = batch["t1"].size(0)
@@ -421,10 +492,16 @@ class Stage2Trainer(BaseTrainer):
 
             with autocast(enabled=self.amp):
                 if self.use_recon:
-                    if recon_branch in ("patch", "slice"):
-                        feats, tokens, mae_pred = model(batch, input_mask=dummy_cls_mask, recon_branch=recon_branch, patch_mask=input_mask)
+                    cross_modal = getattr(self, "cross_modal", True)
+                    if recon_branch == "raw":
+                        feats, tokens, mae_output = model(
+                            batch, recon_branch="raw",
+                            t1_token_mask=t1_in, pet_token_mask=pet_in,
+                        )
+                    elif recon_branch in ("patch", "slice"):
+                        feats, tokens, mae_pred = model(batch, input_mask=dummy_cls_mask, recon_branch=recon_branch, patch_mask=input_mask, cross_modal=cross_modal)
                     else:
-                        feats, tokens, mae_pred = model(batch, input_mask=input_mask, recon_branch="cls")
+                        feats, tokens, mae_pred = model(batch, input_mask=input_mask, recon_branch="cls", cross_modal=cross_modal)
                 else:
                     feats, _, _ = model(batch)
 
@@ -453,15 +530,24 @@ class Stage2Trainer(BaseTrainer):
                     layer_c_vals[L] = (layer_c / n_pairs).item() if torch.is_tensor(layer_c) else layer_c
 
                 # ---------- Recon ----------
+                r_t1_val = r_pet_val = r_snp_val = 0.0
                 if self.use_recon:
-                    r_loss = dimwise_recon_loss(mae_pred, tokens, loss_mask)
+                    if recon_branch == "raw":
+                        r_t1 = patch_feature_recon_loss(
+                            mae_output["t1_pred"], mae_output["t1_target"], t1_loss)
+                        r_pet = patch_feature_recon_loss(
+                            mae_output["pet_pred"], mae_output["pet_target"], pet_loss)
+                        r_loss = 0.5 * (r_t1 + r_pet)
+                        r_t1_val  = r_t1.item()
+                        r_pet_val = r_pet.item()
+                    else:
+                        r_loss = dimwise_recon_loss(mae_pred, tokens, loss_mask)
                     loss = c_loss + self.recon_weight * r_loss
                 else:
                     r_loss = torch.zeros(1, device=self.device).squeeze()
                     loss = c_loss
 
-                # per-modality recon (patch mode만)
-                r_t1_val = r_pet_val = r_snp_val = 0.0
+                # per-modality recon (patch/slice mode)
                 if self.use_recon and recon_branch in ("patch", "slice") and _n_t1 is not None:
                     with torch.no_grad():
                         r_t1_t, r_pet_t, r_snp_t = self._split_patch_recon_loss(
@@ -505,10 +591,11 @@ class Stage2Trainer(BaseTrainer):
                 self.writer.add_scalar("step/loss_c",     c_val, self.global_step)
                 self.writer.add_scalar("step/loss_r",     r_val, self.global_step)
                 self.writer.add_scalar("step/mask_ratio", ratio, self.global_step)
-                if self.use_recon and recon_branch in ("patch", "slice"):
+                if self.use_recon and recon_branch in ("patch", "slice", "raw"):
                     self.writer.add_scalar("step/loss_r_t1",  r_t1_val,  self.global_step)
                     self.writer.add_scalar("step/loss_r_pet", r_pet_val, self.global_step)
-                    self.writer.add_scalar("step/loss_r_snp", r_snp_val, self.global_step)
+                    if recon_branch != "raw":
+                        self.writer.add_scalar("step/loss_r_snp", r_snp_val, self.global_step)
                 for L, lc in layer_c_vals.items():
                     self.writer.add_scalar(f"step/contrastive_L{L}", lc, self.global_step)
             self.global_step += 1

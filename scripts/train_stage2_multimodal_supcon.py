@@ -255,8 +255,8 @@ def supcon_forward(model, batch, input_mask=None, recon_branch="cls", patch_mask
         if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
             D_t1  = t1_out.num_slices
             D_pet = pet_out.num_slices
-            t1_patch  = t1_out.last_hidden_slices.view(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
-            pet_patch = pet_out.last_hidden_slices.view(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
+            t1_patch  = t1_out.last_hidden_slices.reshape(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
+            pet_patch = pet_out.last_hidden_slices.reshape(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
         else:
             t1_patch  = t1_out.last_hidden[:, 1:, :]
             pet_patch = pet_out.last_hidden[:, 1:, :]
@@ -444,9 +444,9 @@ def parse_args():
     g.add_argument("--mask-end", type=float, default=0.90)
     g.add_argument("--warmup-epochs", type=int, default=5)
 
-    g.add_argument("--recon-branch", type=str, default="cls", choices=["cls", "patch", "slice"],
+    g.add_argument("--recon-branch", type=str, default="cls", choices=["cls", "patch", "slice", "raw"],
                    help="cls: CLS dimension-wise 복원. patch: averaged patch token-wise. "
-                        "slice: per-slice(B*D) token-wise (2D encoder 전용).")
+                        "slice: per-slice(B*D) token-wise. raw: per-slice raw pixel 복원.")
 
     # ================================================================
     # [5] Encoder / Checkpoint
@@ -773,19 +773,38 @@ def main():
             r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
         )
 
-    latent_mae = None if args.no_recon else LatentMAE(
-        dim=args.embed_dim,
-        enc_depth=args.mae_enc_depth or args.mae_depth,
-        dec_depth=args.mae_dec_depth or args.mae_depth,
-        heads=args.mae_heads,
-    )
-    if args.no_recon:
+    latent_mae = None
+    raw_pixel_mae = None
+    if not args.no_recon:
+        if args.recon_branch == "raw":
+            from adclip.models.raw_pixel_mae import RawPixelMAE
+            def _get_2d_ps(enc):
+                if hasattr(enc, 'vit') and hasattr(enc.vit, 'patch_embed'):
+                    ps = enc.vit.patch_embed.patch_size
+                    return ps[0] if isinstance(ps, (tuple, list)) else int(ps)
+                if hasattr(enc, 'patch_size_2d'):
+                    return int(enc.patch_size_2d)
+                raise ValueError(f"Cannot determine 2D patch size from {type(enc).__name__}")
+            raw_pixel_mae = RawPixelMAE(
+                dim=args.embed_dim, t1_patch_size=_get_2d_ps(t1_enc),
+                pet_patch_size=_get_2d_ps(pet_enc), in_chans=1,
+            )
+            logger.info("RawPixelMAE 생성 (raw pixel reconstruction)")
+        else:
+            latent_mae = LatentMAE(
+                dim=args.embed_dim,
+                enc_depth=args.mae_enc_depth or args.mae_depth,
+                dec_depth=args.mae_dec_depth or args.mae_depth,
+                heads=args.mae_heads,
+            )
+    else:
         logger.info("--no-recon 모드: LatentMAE 없이 contrastive + SupCon만 사용")
 
     model = MultiModalStage2Model(
         t1_encoder=t1_enc, pet_encoder=pet_enc, snp_encoder=snp_enc,
         hook_layers=args.hook_layers, proj_dim=args.proj_dim,
         temperature=args.temperature, latent_mae=latent_mae,
+        raw_pixel_mae=raw_pixel_mae,
         snp_contrastive=args.snp_contrastive,
     ).to(device)
 
@@ -950,7 +969,10 @@ def main():
 
             # ── mask 생성 ──
             if use_recon:
-                if recon_branch == "patch":
+                if recon_branch == "raw":
+                    t1_in, pet_in, t1_loss, pet_loss, synth_full, ratio = \
+                        mask_helper._build_raw_token_masks(model, batch, epoch)
+                elif recon_branch == "patch":
                     patch_input_mask, patch_loss_mask, synth_full, ratio = \
                         mask_helper._build_patch_masks(model, batch, epoch, D)
                     input_mask = patch_input_mask
@@ -974,7 +996,14 @@ def main():
             with autocast(enabled=args.amp):
                 # ── Forward ──
                 if use_recon:
-                    if recon_branch in ("patch", "slice"):
+                    if recon_branch == "raw":
+                        feats, cls_tokens, mae_output = model(
+                            batch, recon_branch="raw",
+                            t1_token_mask=t1_in, pet_token_mask=pet_in,
+                        )
+                        recon_tokens = cls_tokens
+                        mae_pred = None
+                    elif recon_branch in ("patch", "slice"):
                         feats, cls_tokens, recon_tokens, mae_pred = supcon_forward(
                             model, batch, patch_mask=input_mask, recon_branch=recon_branch,
                         )
@@ -1039,7 +1068,13 @@ def main():
 
                 # ── Reconstruction loss ──
                 if use_recon:
-                    r_loss = dimwise_recon_loss(mae_pred, recon_tokens, loss_mask)
+                    if recon_branch == "raw":
+                        from adclip.train.stage2_trainer import patch_feature_recon_loss
+                        r_t1 = patch_feature_recon_loss(mae_output["t1_pred"], mae_output["t1_target"], t1_loss)
+                        r_pet = patch_feature_recon_loss(mae_output["pet_pred"], mae_output["pet_target"], pet_loss)
+                        r_loss = 0.5 * (r_t1 + r_pet)
+                    else:
+                        r_loss = dimwise_recon_loss(mae_pred, recon_tokens, loss_mask)
                 else:
                     r_loss = torch.tensor(0.0, device=device)
 

@@ -9,6 +9,7 @@ from .encoders import ImageEncoderDistanceLoss3D, ImageEncoderBioMedCLIP2D, Text
 from .latent_mae import LatentMAE
 from .patch_feature_mae import PatchFeatureMAE
 from .raw_pixel_mae import RawPixelMAE
+from .cross_modal_mae import CrossModalPatchMAE
 from .heads import ProjectionHead, ClassifierHead, VarLenTransformerClassifier, MAEOutputClassifier
 
 class MultiModalStage2Model(nn.Module):
@@ -32,6 +33,7 @@ class MultiModalStage2Model(nn.Module):
         latent_mae: Optional[LatentMAE] = None,
         patch_feature_mae: Optional[PatchFeatureMAE] = None,
         raw_pixel_mae: Optional[RawPixelMAE] = None,
+        cross_modal_mae: Optional[CrossModalPatchMAE] = None,
         target_layer: int = 6,
         embed_dim: int = 768,
         snp_contrastive: bool = False,
@@ -56,6 +58,7 @@ class MultiModalStage2Model(nn.Module):
         self.latent_mae = latent_mae
         self.patch_feature_mae = patch_feature_mae
         self.raw_pixel_mae = raw_pixel_mae
+        self.cross_modal_mae = cross_modal_mae
         self.target_layer = target_layer
 
     def forward(
@@ -64,8 +67,9 @@ class MultiModalStage2Model(nn.Module):
         input_mask: Optional[torch.Tensor] = None,
         recon_branch: str = "cls",
         patch_mask: Optional[torch.Tensor] = None,
-        t1_token_mask: Optional[torch.Tensor] = None,   # 신규: (B, N_t1) bool, PatchFeatureMAE용
-        pet_token_mask: Optional[torch.Tensor] = None,  # 신규: (B, N_pet) bool, PatchFeatureMAE용
+        t1_token_mask: Optional[torch.Tensor] = None,   # (B, N_t1) bool, PatchFeatureMAE용
+        pet_token_mask: Optional[torch.Tensor] = None,  # (B, N_pet) bool, PatchFeatureMAE용
+        cross_modal: bool = True,                        # CrossModalPatchMAE: warmup=False
     ):
         """
         input_mask:     (B,3,D)  recon_branch="cls"에서 사용
@@ -249,8 +253,49 @@ class MultiModalStage2Model(nn.Module):
             }
             return feats, cls_tokens, mae_output
 
+        # ── CrossModalPatchMAE 분기 (shared encoder + split decoder) ──
+        if self.cross_modal_mae is not None:
+            if recon_branch in ("patch", "slice"):
+                if patch_mask is None:
+                    raise ValueError(f"patch_mask required for recon_branch='{recon_branch}'")
+
+                B = t1_out.last_hidden.size(0)
+                device = t1_out.last_hidden.device
+
+                if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
+                    D_t1  = t1_out.num_slices
+                    D_pet = pet_out.num_slices
+                    t1_patch  = t1_out.last_hidden_slices.reshape(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
+                    pet_patch = pet_out.last_hidden_slices.reshape(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
+                else:
+                    t1_patch  = t1_out.last_hidden[:, 1:, :]
+                    pet_patch = pet_out.last_hidden[:, 1:, :]
+
+                snp_seq = snp_out.last_hidden
+                tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)
+
+                n_t1  = t1_patch.size(1)
+                n_pet = pet_patch.size(1)
+                mod_ids = torch.cat([
+                    torch.zeros((B, n_t1), dtype=torch.long, device=device),
+                    torch.ones((B, n_pet), dtype=torch.long, device=device),
+                    torch.full((B, snp_seq.size(1)), 2, dtype=torch.long, device=device),
+                ], dim=1)
+
+                mae_pred = self.cross_modal_mae(
+                    tokens=tokens, mask=patch_mask, mod_ids=mod_ids,
+                    n_t1=n_t1, n_pet=n_pet, cross_modal=cross_modal,
+                )
+                return feats, tokens, mae_pred
+
+            # cls 모드
+            mae_pred = self.cross_modal_mae(
+                tokens=cls_tokens, mask=input_mask, cross_modal=cross_modal,
+            )
+            return feats, cls_tokens, mae_pred
+
         # ── 기존: --no-recon 모드 ──────────────────────────────────────
-        if self.latent_mae is None:
+        if self.latent_mae is None and self.cross_modal_mae is None:
             return feats, cls_tokens, None
 
         if recon_branch in ("patch", "slice"):
@@ -264,8 +309,8 @@ class MultiModalStage2Model(nn.Module):
                 # (B*D, N, 768) → reshape → (B, D*N, 768): slice를 token 차원에 누적
                 D_t1  = t1_out.num_slices
                 D_pet = pet_out.num_slices
-                t1_patch  = t1_out.last_hidden_slices.view(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
-                pet_patch = pet_out.last_hidden_slices.view(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
+                t1_patch  = t1_out.last_hidden_slices.reshape(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
+                pet_patch = pet_out.last_hidden_slices.reshape(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
             else:
                 # averaged (B, N, 768)
                 t1_patch  = t1_out.last_hidden[:, 1:, :]

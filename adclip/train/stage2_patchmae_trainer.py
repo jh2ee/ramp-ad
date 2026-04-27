@@ -17,35 +17,7 @@ Stage2Trainer에서 그대로 상속:
 from typing import Dict, List, Optional
 import torch
 
-from adclip.train.stage2_trainer import Stage2Trainer
-
-
-# ─────────────────────────────────────────────────────────────────────
-# Loss
-# ─────────────────────────────────────────────────────────────────────
-
-def patch_feature_recon_loss(
-    pred:      torch.Tensor,  # (B, N, D) decoder output
-    target:    torch.Tensor,  # (B, N, D) intermediate-layer patch features (stop_gradient)
-    loss_mask: torch.Tensor,  # (B, N) bool — True = loss 계산 (masked 위치만)
-) -> torch.Tensor:
-    """
-    Masked patch feature reconstruction loss (element-wise MSE).
-
-    - Masked 위치(loss_mask=True)에서만 MSE 계산.
-    - Visible 위치는 loss에서 완전 제외.
-    - target은 이미 detach된 상태로 전달됨 (encoder의 patch_hidden에서 detach).
-    """
-    if not loss_mask.any():
-        return pred.sum() * 0.0
-
-    mask = loss_mask.unsqueeze(-1).float()  # (B, N, 1) — feature dim으로 broadcast
-    diff = (pred - target) ** 2             # (B, N, D)
-    diff = diff * mask                      # masked 위치만 남김
-
-    # 평균: masked element 수 × feature dim
-    denom = (loss_mask.float().sum() * pred.size(-1)).clamp(min=1.0)
-    return diff.sum() / denom
+from adclip.train.stage2_trainer import Stage2Trainer, patch_feature_recon_loss  # noqa: F401
 
 
 # ─────────────────────────────────────────────────────────────────────
