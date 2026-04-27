@@ -96,7 +96,7 @@ class Stage2PatchMAETrainer(Stage2Trainer):
         )  # (B, 3)
         synth_full = self._pick_synth_full(real_missing, epoch)  # (B, 3)
 
-        use_slice = getattr(self, "recon_branch", "patch") == "slice"
+        use_slice = getattr(self, "recon_branch", "patch") in ("slice", "raw")
 
         if use_slice:
             # slice 모드: mask shape (B*D, N)

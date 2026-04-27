@@ -8,6 +8,7 @@ import torch.nn as nn
 from .encoders import ImageEncoderDistanceLoss3D, ImageEncoderBioMedCLIP2D, TextEncoderDNABERTLSTM
 from .latent_mae import LatentMAE
 from .patch_feature_mae import PatchFeatureMAE
+from .raw_pixel_mae import RawPixelMAE
 from .heads import ProjectionHead, ClassifierHead, VarLenTransformerClassifier, MAEOutputClassifier
 
 class MultiModalStage2Model(nn.Module):
@@ -15,8 +16,10 @@ class MultiModalStage2Model(nn.Module):
     Stage2 모델(업데이트)
       - recon_branch="cls":  각 모달 마지막 hook-layer CLS 3개를 (B,3,D)로 모아 latent MAE 복원
       - recon_branch="patch": 각 모달의 patch/sequence 토큰을 concat해 (B,T,D)로 latent MAE 복원
-      - patch_feature_mae:  모달리티별 독립 decoder로 중간 layer patch features 복원 (신규)
+      - patch_feature_mae:  모달리티별 독립 decoder로 중간 layer patch features 복원
                             t1_token_mask / pet_token_mask가 전달될 때만 활성화
+      - raw_pixel_mae:      모달리티별 독립 decoder로 raw pixel patch 복원
+                            recon_branch="raw" + t1_token_mask/pet_token_mask 전달 시 활성화
     """
     def __init__(
         self,
@@ -27,8 +30,9 @@ class MultiModalStage2Model(nn.Module):
         proj_dim: int,
         temperature: float,
         latent_mae: Optional[LatentMAE] = None,
-        patch_feature_mae: Optional[PatchFeatureMAE] = None,  # 신규
-        target_layer: int = 6,                                 # 신규: 복원 target 레이어
+        patch_feature_mae: Optional[PatchFeatureMAE] = None,
+        raw_pixel_mae: Optional[RawPixelMAE] = None,
+        target_layer: int = 6,
         embed_dim: int = 768,
         snp_contrastive: bool = False,
     ):
@@ -51,6 +55,7 @@ class MultiModalStage2Model(nn.Module):
 
         self.latent_mae = latent_mae
         self.patch_feature_mae = patch_feature_mae
+        self.raw_pixel_mae = raw_pixel_mae
         self.target_layer = target_layer
 
     def forward(
@@ -71,14 +76,16 @@ class MultiModalStage2Model(nn.Module):
         반환:
           - (feats, cls_tokens, None)          — no-recon 모드
           - (feats, cls_tokens, mae_pred)      — latent MAE 모드 (기존)
-          - (feats, cls_tokens, mae_output_dict) — patch_feature_mae 모드 (신규)
+          - (feats, cls_tokens, mae_output_dict) — patch_feature_mae / raw_pixel_mae 모드
         """
-        return_slices = (recon_branch == "slice")
+        return_slices = (recon_branch in ("slice", "raw"))
 
         # patch_feature_mae가 있으면 target_layer의 patch tokens도 추출
+        # raw_pixel_mae는 intermediate feature 불필요 → return_patch_at=None
         return_patch_at = (
             self.target_layer
             if (self.patch_feature_mae is not None
+                and recon_branch != "raw"
                 and t1_token_mask is not None
                 and pet_token_mask is not None)
             else None
@@ -107,7 +114,71 @@ class MultiModalStage2Model(nn.Module):
         snp_cls12 = snp_out.cls_feats[idx_last]
         cls_tokens = torch.stack([t1_cls12, pet_cls12, snp_cls12], dim=1)  # (B,3,D)
 
-        # ── 신규: PatchFeatureMAE 분기 ─────────────────────────────────
+        # ── RawPixelMAE 분기 (recon_branch="raw") ─────────────────────
+        # 항상 per-slice 처리. raw pixel patch를 target으로 사용.
+        if (
+            self.raw_pixel_mae is not None
+            and recon_branch == "raw"
+            and t1_token_mask is not None
+            and pet_token_mask is not None
+        ):
+            if t1_out.last_hidden_slices is None or pet_out.last_hidden_slices is None:
+                raise RuntimeError(
+                    "last_hidden_slices is None — recon_branch='raw'는 "
+                    "return_slices=True를 지원하는 2D encoder(BioMedCLIP2D, DINOv2_2D)에서만 사용 가능합니다."
+                )
+
+            B = t1_out.last_hidden.size(0)
+            D_t1 = t1_out.num_slices
+            D_pet = pet_out.num_slices
+
+            # Decoder input: final-layer per-slice tokens (NOT detached)
+            t1_input = t1_out.last_hidden_slices       # (B*D_t1, N_t1, 768)
+            pet_input = pet_out.last_hidden_slices      # (B*D_pet, N_pet, 768)
+            t1_mask_used = t1_token_mask                # (B*D_t1, N_t1)
+            pet_mask_used = pet_token_mask              # (B*D_pet, N_pet)
+
+            # Raw pixel targets: patchify input images
+            t1_slices = batch["t1"].permute(0, 2, 1, 3, 4).reshape(
+                B * D_t1, batch["t1"].size(1), batch["t1"].size(3), batch["t1"].size(4),
+            )  # (B*D_t1, C, H, W)
+            pet_slices = batch["pet"].permute(0, 2, 1, 3, 4).reshape(
+                B * D_pet, batch["pet"].size(1), batch["pet"].size(3), batch["pet"].size(4),
+            )  # (B*D_pet, C, H, W)
+
+            t1_target = RawPixelMAE.patchify(t1_slices, self.raw_pixel_mae.t1_patch_size)
+            pet_target = RawPixelMAE.patchify(pet_slices, self.raw_pixel_mae.pet_patch_size)
+
+            if self.raw_pixel_mae.per_patch_norm:
+                t1_target = self.raw_pixel_mae.normalize_target(t1_target)
+                pet_target = self.raw_pixel_mae.normalize_target(pet_target)
+
+            t1_target = t1_target.detach()
+            pet_target = pet_target.detach()
+
+            # SNP conditioning: (B, D) → (B*D_mod, D)
+            snp_cls = snp_out.cls_feats[idx_last]
+            snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
+            snp_pet = snp_cls.unsqueeze(1).expand(B, D_pet, -1).reshape(B * D_pet, -1)
+
+            t1_pred = self.raw_pixel_mae._decode_one(
+                t1_input, t1_mask_used, self.raw_pixel_mae.t1_decoder, snp_t1,
+            )
+            pet_pred = self.raw_pixel_mae._decode_one(
+                pet_input, pet_mask_used, self.raw_pixel_mae.pet_decoder, snp_pet,
+            )
+
+            mae_output = {
+                "t1_pred": t1_pred,
+                "pet_pred": pet_pred,
+                "t1_target": t1_target,
+                "pet_target": pet_target,
+                "t1_mask": t1_mask_used,
+                "pet_mask": pet_mask_used,
+            }
+            return feats, cls_tokens, mae_output
+
+        # ── PatchFeatureMAE 분기 ──────────────────────────────────────
         # t1_token_mask / pet_token_mask가 모두 제공된 경우에만 활성화.
         # --no-recon이거나 mask 미제공 시 아래 기존 latent MAE 분기로 fall-through.
         if (

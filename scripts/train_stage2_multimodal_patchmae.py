@@ -286,9 +286,14 @@ def parse_args():
     g.add_argument("--shared-decoder",    action="store_true",
                    help="T1/PET 동일 decoder 사용 (ablation용, 기본은 modality-specific)")
     g.add_argument("--recon-branch",      type=str, default="patch",
-                   choices=["patch", "slice"],
+                   choices=["patch", "slice", "raw"],
                    help="patch: slice 평균 후 averaged PatchFeatureMAE 복원 (기본). "
-                        "slice: per-slice(B*D) 독립 복원 (2D encoder 전용, 메모리 D배 증가).")
+                        "slice: per-slice(B*D) 독립 복원 (2D encoder 전용, 메모리 D배 증가). "
+                        "raw: per-slice raw pixel patch 복원 (2D encoder 전용).")
+    g.add_argument("--per-patch-norm",   action="store_true", default=True,
+                   help="raw 모드: per-patch normalization (MAE 논문 방식, 기본 True)")
+    g.add_argument("--no-per-patch-norm", dest="per_patch_norm", action="store_false",
+                   help="raw 모드: per-patch normalization 비활성화")
 
     # ── SupCon (optional, supcon 스크립트와 동일) ────────────────────
     g.add_argument("--supcon-weight",      type=float, default=0.0,
@@ -623,31 +628,64 @@ def main():
             r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
         )
 
-    # ── PatchFeatureMAE 구성 ──
+    # ── Reconstruction MAE 구성 ──
     patch_mae = None
+    raw_mae = None
     if use_recon:
-        patch_mae = PatchFeatureMAE(
-            dim=args.embed_dim,
-            decoder_depth=args.decoder_depth,
-            decoder_heads=args.decoder_heads,
-            decoder_mlp_ratio=args.decoder_mlp_ratio,
-            snp_conditioning=args.snp_conditioning,
-            shared_decoder=args.shared_decoder,
-        )
-        logger.info(
-            f"PatchFeatureMAE 생성 | depth={args.decoder_depth}  heads={args.decoder_heads}  "
-            f"mlp_ratio={args.decoder_mlp_ratio}  snp_cond={args.snp_conditioning}  "
-            f"shared={args.shared_decoder}"
-        )
+        if args.recon_branch == "raw":
+            # 2D encoder patch size 자동 추출
+            def _get_2d_patch_size(enc):
+                if hasattr(enc, 'vit') and hasattr(enc.vit, 'patch_embed'):
+                    ps = enc.vit.patch_embed.patch_size
+                    return ps[0] if isinstance(ps, (tuple, list)) else int(ps)
+                if hasattr(enc, 'patch_size_2d'):
+                    return int(enc.patch_size_2d)
+                raise ValueError(f"Cannot determine 2D patch size from {type(enc).__name__}")
+
+            from adclip.models.raw_pixel_mae import RawPixelMAE
+            t1_ps = _get_2d_patch_size(t1_enc)
+            pet_ps = _get_2d_patch_size(pet_enc)
+            raw_mae = RawPixelMAE(
+                dim=args.embed_dim,
+                t1_patch_size=t1_ps,
+                pet_patch_size=pet_ps,
+                in_chans=1,
+                decoder_depth=args.decoder_depth,
+                decoder_heads=args.decoder_heads,
+                decoder_mlp_ratio=args.decoder_mlp_ratio,
+                snp_conditioning=args.snp_conditioning,
+                shared_decoder=args.shared_decoder,
+                per_patch_norm=args.per_patch_norm,
+            )
+            logger.info(
+                f"RawPixelMAE 생성 | t1_ps={t1_ps}  pet_ps={pet_ps}  "
+                f"depth={args.decoder_depth}  heads={args.decoder_heads}  "
+                f"per_patch_norm={args.per_patch_norm}"
+            )
+        else:
+            patch_mae = PatchFeatureMAE(
+                dim=args.embed_dim,
+                decoder_depth=args.decoder_depth,
+                decoder_heads=args.decoder_heads,
+                decoder_mlp_ratio=args.decoder_mlp_ratio,
+                snp_conditioning=args.snp_conditioning,
+                shared_decoder=args.shared_decoder,
+            )
+            logger.info(
+                f"PatchFeatureMAE 생성 | depth={args.decoder_depth}  heads={args.decoder_heads}  "
+                f"mlp_ratio={args.decoder_mlp_ratio}  snp_cond={args.snp_conditioning}  "
+                f"shared={args.shared_decoder}"
+            )
     else:
-        logger.info("--no-recon: PatchFeatureMAE 없이 contrastive만 학습")
+        logger.info("--no-recon: reconstruction 없이 contrastive만 학습")
 
     model = MultiModalStage2Model(
         t1_encoder=t1_enc, pet_encoder=pet_enc, snp_encoder=snp_enc,
         hook_layers=args.hook_layers, proj_dim=args.proj_dim,
         temperature=args.temperature,
-        latent_mae=None,               # latent MAE 미사용 (이 스크립트는 patch_feature_mae 전용)
+        latent_mae=None,
         patch_feature_mae=patch_mae,
+        raw_pixel_mae=raw_mae,
         target_layer=args.target_layer,
         embed_dim=args.embed_dim,
         snp_contrastive=args.snp_contrastive,

@@ -3,10 +3,12 @@
 """
 Stage 3: Downstream Classification Finetuning
 
-두 가지 분류 방법:
+세 가지 분류 방법:
   1. mae_encoder  — Latent MAE encoder 출력 → mean pool → MLP classifier
   2. cls_mean     — 각 modality encoder CLS token → valid token mean pooling → MLP classifier
                     (missing modality 가변 처리: 1~3개 token 모두 대응)
+  3. transformer  — 각 modality encoder CLS token → 소형 Transformer encoder
+                    (missing modality는 key_padding_mask로 제외) → mean pool → Linear
 
 --unfreeze 옵션으로 학습 파라미터 제어 (조합 가능):
   (미지정)  : backbone 전체 freeze, MLP head만 학습 (linear probing)
@@ -55,6 +57,7 @@ from adclip.models.encoders import (
 )
 from adclip.models.latent_mae import LatentMAE
 from adclip.models.multimodal import MultiModalStage2Model
+from adclip.models.heads import VarLenTransformerClassifier
 from adclip.utils.lora import (
     LoRALinear,
     replace_linear_with_lora,
@@ -134,13 +137,14 @@ class Stage3Model(nn.Module):
     Stage2 모델을 backbone으로 사용하고 classifier를 붙인 finetuning 모델.
 
     mode:
-      - "mae_encoder": patch 토큰 → MAE encoder → mean pool → MLP
-      - "cls_mean":    modality encoder CLS → pooling (mean or learnable) → MLP
+      - "mae_encoder":  patch 토큰 → MAE encoder → mean pool → MLP
+      - "cls_mean":     modality encoder CLS → pooling (mean or learnable) → MLP
+      - "transformer":  modality encoder CLS → 소형 Transformer → masked mean pool → Linear
 
     unfreeze: set of {"lora", "mae", "enc_lora", "full"} 조합으로 학습 파라미터 제어
-      - 빈 set      : backbone 전체 freeze, MLP head만 학습 (linear probing)
-      - {"lora"}     : MAE encoder에 LoRA 삽입 + mod_embed/mask_embed + MLP (권장)
-      - {"mae"}      : MAE encoder 전체 unfreeze + mod_embed/mask_embed + MLP
+      - 빈 set      : backbone 전체 freeze, classifier head만 학습 (linear probing)
+      - {"lora"}     : MAE encoder에 LoRA 삽입 + mod_embed/mask_embed + head (권장)
+      - {"mae"}      : MAE encoder 전체 unfreeze + mod_embed/mask_embed + head
       - {"enc_lora"} : modality encoder의 기존 LoRA adapter(A,B) unfreeze
       - {"full"}     : backbone 전체 학습 (과적합 주의)
     """
@@ -148,7 +152,7 @@ class Stage3Model(nn.Module):
     def __init__(
         self,
         stage2: MultiModalStage2Model,
-        classifier: MLPClassifier,
+        classifier: nn.Module,
         mode: str,
         embed_dim: int = 768,
         unfreeze: set = None,
@@ -284,6 +288,12 @@ class Stage3Model(nn.Module):
                 valid_float = valid_mask.unsqueeze(-1)           # (B, 3, 1)
                 denom = valid_float.sum(dim=1).clamp(min=1e-6)   # (B, 1)
                 feat = (cls_src * valid_float).sum(dim=1) / denom  # (B, D)
+
+        elif self.mode == "transformer":
+            enc_needs_grad = bool({"enc_lora", "full"} & self.unfreeze)
+            cls_src = cls_tokens if enc_needs_grad else cls_tokens.detach()
+            valid_mask = ~real_missing  # (B, 3) bool — True = 존재
+            return self.classifier(cls_src, valid_mask)  # (B, num_classes)
 
         else:
             raise ValueError(f"Unknown classifier mode: {self.mode}")
@@ -439,9 +449,10 @@ def parse_args():
     # ================================================================
     g = p.add_argument_group("Classifier")
     g.add_argument("--classifier-mode", type=str, default="mae_encoder",
-                   choices=["mae_encoder", "cls_mean"],
+                   choices=["mae_encoder", "cls_mean", "transformer"],
                    help="mae_encoder: patch 토큰 → MAE encoder → mean pool → MLP  |  "
-                        "cls_mean: modality encoder CLS → pooling → MLP")
+                        "cls_mean: modality encoder CLS → pooling → MLP  |  "
+                        "transformer: CLS tokens → 소형 Transformer → masked mean pool → Linear")
     g.add_argument("--cls-pool", type=str, default="mean",
                    choices=["mean", "learnable"],
                    help="cls_mean 모드 전용. mean: 단순 평균  |  learnable: modality별 학습 가중치")
@@ -449,6 +460,16 @@ def parse_args():
                    help="MLP hidden layer dimension. 0이면 Linear 단층 (linear probing)")
     g.add_argument("--mlp-drop",    type=float, default=0.1)
     g.add_argument("--num-classes", type=int,   default=1, help="binary=1")
+
+    # transformer classifier 전용 옵션
+    g.add_argument("--tf-cls-depth", type=int, default=2,
+                   help="transformer classifier의 Transformer encoder depth")
+    g.add_argument("--tf-cls-heads", type=int, default=4,
+                   help="transformer classifier의 attention head 수")
+    g.add_argument("--tf-cls-mlp-ratio", type=float, default=4.0,
+                   help="transformer classifier의 FFN hidden dim 배율")
+    g.add_argument("--tf-cls-drop", type=float, default=0.1,
+                   help="transformer classifier의 dropout")
 
     # ================================================================
     # [4] Backbone Freeze / Unfreeze
@@ -767,12 +788,23 @@ def main():
     stage2 = build_stage2_model(args, num_genes, device)
 
     # ---- Classifier 생성 ----
-    classifier = MLPClassifier(
-        in_dim=args.embed_dim,
-        hidden_dim=args.mlp_hidden_dim,
-        num_classes=args.num_classes,
-        drop=args.mlp_drop,
-    )
+    if args.classifier_mode == "transformer":
+        classifier = VarLenTransformerClassifier(
+            embed_dim=args.embed_dim,
+            num_modalities=3,
+            num_classes=args.num_classes,
+            depth=args.tf_cls_depth,
+            num_heads=args.tf_cls_heads,
+            mlp_ratio=args.tf_cls_mlp_ratio,
+            drop=args.tf_cls_drop,
+        )
+    else:
+        classifier = MLPClassifier(
+            in_dim=args.embed_dim,
+            hidden_dim=args.mlp_hidden_dim,
+            num_classes=args.num_classes,
+            drop=args.mlp_drop,
+        )
 
     # ---- Stage3 모델 조립 ----
     unfreeze_set = set(args.unfreeze)
@@ -793,6 +825,9 @@ def main():
     logger.info(f"Classifier mode: {args.classifier_mode}")
     if args.classifier_mode == "cls_mean":
         logger.info(f"CLS pooling: {args.cls_pool}")
+    elif args.classifier_mode == "transformer":
+        logger.info(f"Transformer classifier: depth={args.tf_cls_depth}, heads={args.tf_cls_heads}, "
+                     f"mlp_ratio={args.tf_cls_mlp_ratio}, drop={args.tf_cls_drop}")
     logger.info(f"Unfreeze: {unfreeze_set or {'none (linear probing)'}}")
     logger.info(f"Trainable params: {trainable_params:,} / Total: {total_params:,}")
 
