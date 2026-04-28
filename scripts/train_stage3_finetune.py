@@ -871,38 +871,43 @@ def main():
     logger.info(f"TensorBoard → {tb_dir}")
 
     # ---- 학습 루프 ----
-    best_metric = -1.0  # val AUC 기준
-    best_epoch = -1
+    best_auc = -1.0
+    best_acc = -1.0
+    best_auc_epoch = -1
+    best_acc_epoch = -1
     patience_counter = 0
-    best_ckpt_path = os.path.join(args.out_dir, "best_stage3.pt")
+    best_auc_ckpt_path = os.path.join(args.out_dir, "best_auc_stage3.pt")
+    best_acc_ckpt_path = os.path.join(args.out_dir, "best_acc_stage3.pt")
 
     # --test-only: 학습 건너뛰고 best ckpt 로드 후 test 평가만 수행
     if args.test_only:
         assert test_loader is not None, "--test-only 사용 시 --test-csv 필수"
-        assert os.path.isfile(best_ckpt_path), f"best checkpoint 없음: {best_ckpt_path}"
-        best_state = torch.load(best_ckpt_path, map_location=device)
-        model.load_state_dict(best_state["model"])
-        best_epoch = best_state.get("epoch", -1)
-        logger.info(f"[test-only] best model (epoch={best_epoch}) 로드: {best_ckpt_path}")
         pos_weight = torch.tensor([args.pos_weight], device=device)
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-        test_loss, test_acc, test_auc, test_f1, test_bacc, test_sen, test_spe = evaluate(
-            model, test_loader, criterion, device, args.amp
-        )
-        logger.info(
-            f"[TEST] loss={test_loss:.4f}  acc={test_acc:.4f}  auc={test_auc:.4f}  "
-            f"bacc={test_bacc:.4f}  sen={test_sen:.4f}  spe={test_spe:.4f}  f1={test_f1:.4f}"
-        )
-        test_result = {
-            "test_loss": test_loss,
-            "test_acc": test_acc,
-            "test_auc": test_auc,
-            "test_bacc": test_bacc,
-            "test_sen": test_sen,
-            "test_spe": test_spe,
-            "test_f1": test_f1,
-            "best_epoch": best_epoch,
-        }
+        test_result = {}
+
+        for ckpt_name, ckpt_path in [("best_auc", best_auc_ckpt_path), ("best_acc", best_acc_ckpt_path)]:
+            if not os.path.isfile(ckpt_path):
+                logger.info(f"[test-only] {ckpt_name} checkpoint 없음: {ckpt_path}, skip")
+                continue
+            best_state = torch.load(ckpt_path, map_location=device)
+            model.load_state_dict(best_state["model"])
+            ep = best_state.get("epoch", -1)
+            logger.info(f"[test-only] {ckpt_name} model (epoch={ep}) 로드: {ckpt_path}")
+
+            t_loss, t_acc, t_auc, t_f1, t_bacc, t_sen, t_spe = evaluate(
+                model, test_loader, criterion, device, args.amp
+            )
+            logger.info(
+                f"[TEST-{ckpt_name}] loss={t_loss:.4f}  acc={t_acc:.4f}  auc={t_auc:.4f}  "
+                f"bacc={t_bacc:.4f}  sen={t_sen:.4f}  spe={t_spe:.4f}  f1={t_f1:.4f}"
+            )
+            test_result[ckpt_name] = {
+                "test_loss": t_loss, "test_acc": t_acc, "test_auc": t_auc,
+                "test_bacc": t_bacc, "test_sen": t_sen, "test_spe": t_spe,
+                "test_f1": t_f1, "best_epoch": ep,
+            }
+
         result_path = os.path.join(args.out_dir, "test_result.json")
         with open(result_path, "w") as f:
             json.dump(test_result, f, indent=2)
@@ -964,11 +969,13 @@ def main():
                 f"bacc={val_bacc:.4f}  sen={val_sen:.4f}  spe={val_spe:.4f}  f1={val_f1:.4f}"
             )
 
-            # best model 기준: val AUC
-            if val_auc > best_metric:
-                best_metric = val_auc
-                best_epoch = epoch
-                patience_counter = 0
+            # best model 저장: AUC / ACC 각각 독립 추적
+            improved = False
+
+            if val_auc > best_auc:
+                best_auc = val_auc
+                best_auc_epoch = epoch
+                improved = True
                 torch.save(
                     {
                         "epoch": epoch,
@@ -978,15 +985,36 @@ def main():
                         "val_acc": val_acc,
                         "args": vars(args),
                     },
-                    best_ckpt_path,
+                    best_auc_ckpt_path,
                 )
-                logger.info(f"  => Best model saved (AUC={val_auc:.4f}) → {best_ckpt_path}")
+                logger.info(f"  => Best AUC model saved (AUC={val_auc:.4f}) → {best_auc_ckpt_path}")
+
+            if val_acc > best_acc:
+                best_acc = val_acc
+                best_acc_epoch = epoch
+                improved = True
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "classifier": model.classifier.state_dict(),
+                        "model": model.state_dict(),
+                        "val_auc": val_auc,
+                        "val_acc": val_acc,
+                        "args": vars(args),
+                    },
+                    best_acc_ckpt_path,
+                )
+                logger.info(f"  => Best ACC model saved (ACC={val_acc:.4f}) → {best_acc_ckpt_path}")
+
+            if improved:
+                patience_counter = 0
             else:
                 patience_counter += 1
                 if patience_counter >= args.patience:
                     logger.info(
                         f"  Early stopping at epoch {epoch} (patience={args.patience}, "
-                        f"best_epoch={best_epoch}, best_auc={best_metric:.4f})"
+                        f"best_auc_epoch={best_auc_epoch}, best_auc={best_auc:.4f}, "
+                        f"best_acc_epoch={best_acc_epoch}, best_acc={best_acc:.4f})"
                     )
                     break
         else:
@@ -1020,39 +1048,37 @@ def main():
     logger.info(f"Last checkpoint → {last_path}")
 
     if val_loader is not None:
-        logger.info(f"Best epoch={best_epoch}  val_auc={best_metric:.4f}")
+        logger.info(f"Best AUC epoch={best_auc_epoch}  val_auc={best_auc:.4f}")
+        logger.info(f"Best ACC epoch={best_acc_epoch}  val_acc={best_acc:.4f}")
 
     writer.close()
 
     # ---- Test set 평가 ----
     if test_loader is not None:
-        # best model 로드
-        if os.path.isfile(best_ckpt_path):
-            best_state = torch.load(best_ckpt_path, map_location=device)
+        test_result = {}
+
+        for ckpt_name, ckpt_path in [("best_auc", best_auc_ckpt_path), ("best_acc", best_acc_ckpt_path)]:
+            if not os.path.isfile(ckpt_path):
+                logger.info(f"Test 평가: {ckpt_name} checkpoint 없음, skip")
+                continue
+            best_state = torch.load(ckpt_path, map_location=device)
             model.load_state_dict(best_state["model"])
-            logger.info(f"Test 평가: best model (epoch={best_state.get('epoch', '?')}) 로드")
-        else:
-            logger.info("Test 평가: best checkpoint 없음, 현재 모델 사용")
+            ep = best_state.get("epoch", "?")
+            logger.info(f"Test 평가: {ckpt_name} model (epoch={ep}) 로드")
 
-        test_loss, test_acc, test_auc, test_f1, test_bacc, test_sen, test_spe = evaluate(
-            model, test_loader, criterion, device, args.amp
-        )
-        logger.info(
-            f"[TEST] loss={test_loss:.4f}  acc={test_acc:.4f}  auc={test_auc:.4f}  "
-            f"bacc={test_bacc:.4f}  sen={test_sen:.4f}  spe={test_spe:.4f}  f1={test_f1:.4f}"
-        )
+            t_loss, t_acc, t_auc, t_f1, t_bacc, t_sen, t_spe = evaluate(
+                model, test_loader, criterion, device, args.amp
+            )
+            logger.info(
+                f"[TEST-{ckpt_name}] loss={t_loss:.4f}  acc={t_acc:.4f}  auc={t_auc:.4f}  "
+                f"bacc={t_bacc:.4f}  sen={t_sen:.4f}  spe={t_spe:.4f}  f1={t_f1:.4f}"
+            )
+            test_result[ckpt_name] = {
+                "test_loss": t_loss, "test_acc": t_acc, "test_auc": t_auc,
+                "test_bacc": t_bacc, "test_sen": t_sen, "test_spe": t_spe,
+                "test_f1": t_f1, "best_epoch": best_state.get("epoch", -1),
+            }
 
-        # test 결과를 파일로 저장
-        test_result = {
-            "test_loss": test_loss,
-            "test_acc": test_acc,
-            "test_auc": test_auc,
-            "test_bacc": test_bacc,
-            "test_sen": test_sen,
-            "test_spe": test_spe,
-            "test_f1": test_f1,
-            "best_epoch": best_state.get("epoch", -1) if os.path.isfile(best_ckpt_path) else -1,
-        }
         result_path = os.path.join(args.out_dir, "test_result.json")
         with open(result_path, "w") as f:
             json.dump(test_result, f, indent=2)
