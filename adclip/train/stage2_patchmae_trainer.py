@@ -145,8 +145,8 @@ class Stage2PatchMAETrainer(Stage2Trainer):
 
                 B = batch["t1"].size(0)
                 try:
-                    # 마스크 미전달 → patch_feature_mae 분기 skip → (feats, cls_tokens, None)
-                    feats, _, _ = model(batch)
+                    # 마스크 미전달 → patch_feature_mae 분기 skip
+                    feats, *_ = model(batch)
                 except Exception as e:
                     self.logger.warning(f"[vis] forward 오류 건너뜀: {e}")
                     continue

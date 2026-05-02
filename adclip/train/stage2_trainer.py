@@ -514,7 +514,7 @@ class Stage2Trainer(BaseTrainer):
                         else:
                             feats, tokens, mae_pred = result
                 else:
-                    feats, _, _ = model(batch)
+                    feats, *_ = model(batch)
 
                 # ---------- Contrastive ----------
                 c_loss = 0.0
@@ -677,20 +677,22 @@ class Stage2Trainer(BaseTrainer):
 
                 B = batch["t1"].size(0)
                 try:
+                    use_snp = getattr(self, "use_snp", True)
+                    M = 2 if not use_snp else 3
                     if not self.use_recon:
-                        feats, _, _ = model(batch)
+                        feats, *_ = model(batch)
                     elif self.recon_branch == "patch":
                         n_t1 = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
                         n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
-                        n_snp = int(batch["snp_input_ids"].size(1))
+                        n_snp = int(batch["snp_input_ids"].size(1)) if use_snp else 0
                         T = n_t1 + n_pet + n_snp
                         no_patch = torch.zeros((B, T, D), dtype=torch.bool, device=self.device)
-                        dummy_cls = torch.zeros((B, 3, D), dtype=torch.bool, device=self.device)
-                        feats, _, _ = model(batch, input_mask=dummy_cls,
+                        dummy_cls = torch.zeros((B, M, D), dtype=torch.bool, device=self.device)
+                        feats, *_ = model(batch, input_mask=dummy_cls,
                                             recon_branch="patch", patch_mask=no_patch)
                     else:
-                        dummy_cls = torch.zeros((B, 3, D), dtype=torch.bool, device=self.device)
-                        feats, _, _ = model(batch, input_mask=dummy_cls)
+                        dummy_cls = torch.zeros((B, M, D), dtype=torch.bool, device=self.device)
+                        feats, *_ = model(batch, input_mask=dummy_cls)
                 except Exception as e:
                     self.logger.warning(f"[vis] forward 오류 건너뜀: {e}")
                     continue
