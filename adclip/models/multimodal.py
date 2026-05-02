@@ -264,6 +264,8 @@ class MultiModalStage2Model(nn.Module):
             return feats, cls_tokens, mae_output
 
         # ── CrossModalPatchMAE 분기 (shared encoder + split decoder) ──
+        # SNP는 prior: warmup(cross_modal=False)에서 제외, post-warmup에서만 참여
+        # T1/PET만 복원 대상
         if self.cross_modal_mae is not None:
             if recon_branch in ("patch", "slice"):
                 if patch_mask is None:
@@ -275,36 +277,68 @@ class MultiModalStage2Model(nn.Module):
                 if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
                     D_t1  = t1_out.num_slices
                     D_pet = pet_out.num_slices
-                    t1_patch  = t1_out.last_hidden_slices.reshape(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
+                    t1_patch = t1_out.last_hidden_slices.reshape(B, D_t1 * t1_out.last_hidden_slices.size(1), -1)
                     pet_patch = pet_out.last_hidden_slices.reshape(B, D_pet * pet_out.last_hidden_slices.size(1), -1)
                 else:
-                    t1_patch  = t1_out.last_hidden[:, 1:, :]
+                    t1_patch = t1_out.last_hidden[:, 1:, :]
                     pet_patch = pet_out.last_hidden[:, 1:, :]
 
-                tok_list = [t1_patch, pet_patch]
-                id_list = [
-                    torch.zeros((B, t1_patch.size(1)), dtype=torch.long, device=device),
-                    torch.ones((B, pet_patch.size(1)), dtype=torch.long, device=device),
-                ]
-                if self.use_snp:
-                    tok_list.append(snp_out.last_hidden)
-                    id_list.append(torch.full((B, snp_out.last_hidden.size(1)), 2, dtype=torch.long, device=device))
+                n_t1 = t1_patch.size(1)
+                n_pet = pet_patch.size(1)
 
-                tokens = torch.cat(tok_list, dim=1)
-                mod_ids = torch.cat(id_list, dim=1)
-                n_t1, n_pet = t1_patch.size(1), pet_patch.size(1)
+                # patch_mask: (B, T, D) where T = n_t1 + n_pet (+ n_snp for LatentMAE)
+                # CrossModalMAE는 T1/PET만 복원 → mask를 T1/PET 부분만 분리
+                t1_mask = patch_mask[:, :n_t1, :]
+                pet_mask = patch_mask[:, n_t1:n_t1 + n_pet, :]
 
-                mae_pred = self.cross_modal_mae(
-                    tokens=tokens, mask=patch_mask, mod_ids=mod_ids,
-                    n_t1=n_t1, n_pet=n_pet, cross_modal=cross_modal,
+                t1_mod_ids = torch.zeros((B, n_t1), dtype=torch.long, device=device)
+                pet_mod_ids = torch.ones((B, n_pet), dtype=torch.long, device=device)
+
+                # SNP prior (cross_modal=True일 때만 사용)
+                snp_tokens = snp_mod_ids = None
+                if self.use_snp and snp_out is not None:
+                    snp_tokens = snp_out.last_hidden
+                    snp_mod_ids = torch.full((B, snp_tokens.size(1)), 2, dtype=torch.long, device=device)
+
+                t1_pred, pet_pred = self.cross_modal_mae(
+                    t1_tokens=t1_patch, pet_tokens=pet_patch,
+                    t1_mask=t1_mask, pet_mask=pet_mask,
+                    t1_mod_ids=t1_mod_ids, pet_mod_ids=pet_mod_ids,
+                    snp_tokens=snp_tokens, snp_mod_ids=snp_mod_ids,
+                    cross_modal=cross_modal,
                 )
-                return feats, tokens, mae_pred
+
+                # T1+PET concat으로 반환 (dimwise_recon_loss 호환)
+                recon_tokens = torch.cat([t1_patch, pet_patch], dim=1)
+                mae_pred = torch.cat([t1_pred, pet_pred], dim=1)
+                loss_mask = torch.cat([t1_mask, pet_mask], dim=1)
+                return feats, recon_tokens, mae_pred, loss_mask
 
             # cls 모드
-            mae_pred = self.cross_modal_mae(
-                tokens=cls_tokens, mask=input_mask, cross_modal=cross_modal,
+            n_img = 2  # T1 + PET
+            t1_cls = cls_tokens[:, :1, :]
+            pet_cls = cls_tokens[:, 1:2, :]
+            t1_mask_cls = input_mask[:, :1, :] if input_mask is not None else torch.zeros_like(t1_cls, dtype=torch.bool)
+            pet_mask_cls = input_mask[:, 1:2, :] if input_mask is not None else torch.zeros_like(pet_cls, dtype=torch.bool)
+            t1_mod = torch.zeros((cls_tokens.size(0), 1), dtype=torch.long, device=cls_tokens.device)
+            pet_mod = torch.ones((cls_tokens.size(0), 1), dtype=torch.long, device=cls_tokens.device)
+
+            snp_tokens = snp_mod_ids = None
+            if self.use_snp and cls_tokens.size(1) > 2:
+                snp_tokens = cls_tokens[:, 2:, :]
+                snp_mod_ids = torch.full((cls_tokens.size(0), 1), 2, dtype=torch.long, device=cls_tokens.device)
+
+            t1_pred, pet_pred = self.cross_modal_mae(
+                t1_tokens=t1_cls, pet_tokens=pet_cls,
+                t1_mask=t1_mask_cls, pet_mask=pet_mask_cls,
+                t1_mod_ids=t1_mod, pet_mod_ids=pet_mod,
+                snp_tokens=snp_tokens, snp_mod_ids=snp_mod_ids,
+                cross_modal=cross_modal,
             )
-            return feats, cls_tokens, mae_pred
+            recon_tokens = torch.cat([t1_cls, pet_cls], dim=1)
+            mae_pred = torch.cat([t1_pred, pet_pred], dim=1)
+            loss_mask = torch.cat([t1_mask_cls, pet_mask_cls], dim=1)
+            return feats, recon_tokens, mae_pred, loss_mask
 
         # ── 기존: --no-recon 모드 ──────────────────────────────────────
         if self.latent_mae is None and self.cross_modal_mae is None:

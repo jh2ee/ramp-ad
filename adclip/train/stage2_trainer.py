@@ -501,9 +501,18 @@ class Stage2Trainer(BaseTrainer):
                             t1_token_mask=t1_in, pet_token_mask=pet_in,
                         )
                     elif recon_branch in ("patch", "slice"):
-                        feats, tokens, mae_pred = model(batch, input_mask=dummy_cls_mask, recon_branch=recon_branch, patch_mask=input_mask, cross_modal=cross_modal)
+                        result = model(batch, input_mask=dummy_cls_mask, recon_branch=recon_branch, patch_mask=input_mask, cross_modal=cross_modal)
+                        if len(result) == 4:
+                            # CrossModalPatchMAE: returns (feats, tokens, mae_pred, cm_loss_mask)
+                            feats, tokens, mae_pred, loss_mask = result
+                        else:
+                            feats, tokens, mae_pred = result
                     else:
-                        feats, tokens, mae_pred = model(batch, input_mask=input_mask, recon_branch="cls", cross_modal=cross_modal)
+                        result = model(batch, input_mask=input_mask, recon_branch="cls", cross_modal=cross_modal)
+                        if len(result) == 4:
+                            feats, tokens, mae_pred, loss_mask = result
+                        else:
+                            feats, tokens, mae_pred = result
                 else:
                     feats, _, _ = model(batch)
 

@@ -663,12 +663,19 @@ def main():
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
     )
 
-    # warmup 전용 loader: full-modal 샘플만
-    full_modal_indices = train_ds.get_full_modal_indices()
-    logger.info(
-        f"Full-modal samples: {len(full_modal_indices)}/{len(train_ds)} "
-        f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"
-    )
+    # warmup 전용 loader: CrossModalMAE/no-snp → T1+PET만, 그 외 → 전체 모달리티
+    if args.no_snp or args.mae_type == "crossmodal":
+        full_modal_indices = train_ds.get_imaging_full_indices()
+        logger.info(
+            f"Imaging-full samples (T1+PET): {len(full_modal_indices)}/{len(train_ds)} "
+            f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"
+        )
+    else:
+        full_modal_indices = train_ds.get_full_modal_indices()
+        logger.info(
+            f"Full-modal samples (T1+PET+SNP): {len(full_modal_indices)}/{len(train_ds)} "
+            f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"
+        )
     warmup_loader = DataLoader(
         train_ds, batch_size=args.batch_size,
         sampler=SubsetRandomSampler(full_modal_indices), drop_last=True,
@@ -1065,15 +1072,15 @@ def main():
                         recon_tokens = cls_tokens
                         mae_pred = None
                     elif use_crossmodal_mae:
-                        # CrossModalPatchMAE: model.forward() 경유 (cross_modal_mae 분기)
+                        # CrossModalPatchMAE: model.forward() 경유 (4-value return)
                         _cm = getattr(mask_helper, "cross_modal", True)
                         if recon_branch in ("patch", "slice"):
-                            feats, recon_tokens, mae_pred = model(
+                            feats, recon_tokens, mae_pred, loss_mask = model(
                                 batch, recon_branch=recon_branch,
                                 patch_mask=input_mask, cross_modal=_cm,
                             )
                         else:
-                            feats, recon_tokens, mae_pred = model(
+                            feats, recon_tokens, mae_pred, loss_mask = model(
                                 batch, input_mask=input_mask,
                                 recon_branch="cls", cross_modal=_cm,
                             )

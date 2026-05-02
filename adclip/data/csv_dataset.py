@@ -125,6 +125,18 @@ class MultiModalCSVDataset(Dataset):
             indices.append(i)
         return indices
 
+    def get_imaging_full_indices(self) -> List[int]:
+        """t1, pet 모두 존재하는 샘플의 index 목록 (SNP 무관)."""
+        indices = []
+        for i in range(len(self.df)):
+            row = self.df.iloc[i]
+            if self._is_missing(row.get(self.t1_col, "")):
+                continue
+            if self._is_missing(row.get(self.pet_col, "")):
+                continue
+            indices.append(i)
+        return indices
+
     def __len__(self):
         return len(self.df)
 

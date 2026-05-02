@@ -510,7 +510,7 @@ def main():
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
     )
 
-    full_modal_indices = train_ds.get_full_modal_indices()
+    full_modal_indices = train_ds.get_imaging_full_indices() if args.no_snp else train_ds.get_full_modal_indices()
     logger.info(
         f"Full-modal samples: {len(full_modal_indices)}/{len(train_ds)} "
         f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"

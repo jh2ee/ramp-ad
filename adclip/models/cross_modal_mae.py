@@ -4,15 +4,19 @@
 Cross-Modal Patch MAE: shared encoder + split decoder.
 
 LatentMAE 구조에서 decoder만 모달리티별로 분기:
-  - Shared encoder: T1+PET+SNP 토큰을 concat 후 cross-modal self-attention
+  - Shared encoder: T1+PET(+SNP) 토큰을 concat 후 self-attention
   - Split decoder: T1/PET 각각 독립 transformer decoder + prediction head
-  - SNP: encoder에서 cross-modal attention 참여, decoder는 simple linear
+  - SNP: reconstruction 대상 아님 (disease prior로만 사용)
 
-Warmup attention masking:
-  - warmup 동안 encoder에 block-diagonal attention mask 적용
-    → 각 모달리티는 자기 자신의 토큰만 attend (intra-modal only)
-  - warmup 이후 mask 제거 → 전체 cross-modal attention 활성화
-    → missing T1을 PET+SNP 정보로 복원 가능 (cross-modal reconstruction)
+Warmup (cross_modal=False):
+  - encoder에 T1+PET 토큰만 입력 (SNP 미참여)
+  - block-diagonal attention mask → T1은 T1만, PET는 PET만 attend
+  - 각 decoder가 자체 intra-modal reconstruction 능력 확보
+
+Post-warmup (cross_modal=True):
+  - encoder에 T1+PET+SNP 토큰 모두 입력
+  - full attention → T1/PET가 SNP에 attend → disease prior 활용
+  - SNP는 복원 대상 아님 (pred에서 제외, loss 미포함)
 """
 
 from typing import Optional
@@ -24,16 +28,10 @@ class CrossModalPatchMAE(nn.Module):
     """
     Shared encoder + split decoder MAE.
 
-    Args:
-        dim:            embedding dimension (768)
-        enc_depth:      shared encoder depth
-        dec_depth:      per-modality decoder depth
-        heads:          encoder attention heads
-        mlp_ratio:      encoder FFN expansion ratio
-        num_modalities: modality 수 (기본 3: T1, PET, SNP)
-        dec_heads:      decoder attention heads (미지정 시 heads 사용)
-        dec_mlp_ratio:  decoder FFN expansion ratio (미지정 시 mlp_ratio 사용)
-        shared_decoder: True이면 T1/PET 동일 decoder 사용 (ablation)
+    SNP는 disease prior로만 사용:
+      - warmup: encoder 시퀀스에서 제외
+      - post-warmup: encoder 시퀀스에 추가되나 복원 대상 아님
+      - T1/PET만 split decoder로 복원
     """
 
     def __init__(
@@ -56,7 +54,7 @@ class CrossModalPatchMAE(nn.Module):
         dec_heads = dec_heads or heads
         dec_mlp_ratio = dec_mlp_ratio or mlp_ratio
 
-        # ── Shared encoder (LatentMAE와 동일) ──
+        # ── Shared encoder ──
         enc_layer = nn.TransformerEncoderLayer(
             d_model=dim, nhead=heads,
             dim_feedforward=int(dim * mlp_ratio),
@@ -64,13 +62,13 @@ class CrossModalPatchMAE(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=enc_depth)
 
-        # Modality embedding + mask token
+        # Modality embedding (0=T1, 1=PET, 2=SNP)
         self.num_modalities = num_modalities
         self.mod_embed = nn.Embedding(num_modalities, dim)
         self.mask_embed = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_embed, std=0.02)
 
-        # ── Split decoders (모달리티별) ──
+        # ── Split decoders (T1/PET만, SNP 복원 없음) ──
         def _make_decoder():
             layer = nn.TransformerEncoderLayer(
                 d_model=dim, nhead=dec_heads,
@@ -87,78 +85,75 @@ class CrossModalPatchMAE(nn.Module):
             self.t1_decoder = _make_decoder()
             self.pet_decoder = _make_decoder()
 
-        # Prediction heads
         self.t1_pred = nn.Linear(dim, dim)
         self.pet_pred = nn.Linear(dim, dim)
-        self.snp_pred = nn.Linear(dim, dim)
 
     def forward(
         self,
-        tokens: torch.Tensor,
-        mask: torch.Tensor,
-        mod_ids: Optional[torch.Tensor] = None,
-        n_t1: Optional[int] = None,
-        n_pet: Optional[int] = None,
+        t1_tokens: torch.Tensor,
+        pet_tokens: torch.Tensor,
+        t1_mask: torch.Tensor,
+        pet_mask: torch.Tensor,
+        t1_mod_ids: torch.Tensor,
+        pet_mod_ids: torch.Tensor,
+        snp_tokens: Optional[torch.Tensor] = None,
+        snp_mod_ids: Optional[torch.Tensor] = None,
         cross_modal: bool = True,
     ):
         """
         Args:
-            tokens:       (B, T, D) — concat된 [T1; PET; SNP] 토큰
-            mask:         (B, T, D) — True=masked (dim-wise, LatentMAE와 동일 형식)
-            mod_ids:      (B, T) — 각 토큰의 모달리티 id (0=T1, 1=PET, 2=SNP)
-            n_t1:         T1 토큰 수 (patch/slice 모드에서 split 기준)
-            n_pet:        PET 토큰 수
-            cross_modal:  False=warmup (intra-modal attention only),
-                          True=full cross-modal attention
+            t1_tokens:   (B, N_t1, D) — T1 patch tokens
+            pet_tokens:  (B, N_pet, D) — PET patch tokens
+            t1_mask:     (B, N_t1, D) — T1 dim-wise mask
+            pet_mask:    (B, N_pet, D) — PET dim-wise mask
+            t1_mod_ids:  (B, N_t1) — T1 modality ids (all 0)
+            pet_mod_ids: (B, N_pet) — PET modality ids (all 1)
+            snp_tokens:  (B, N_snp, D) — SNP tokens (prior, 복원 대상 아님)
+            snp_mod_ids: (B, N_snp) — SNP modality ids (all 2)
+            cross_modal: False=warmup (T1+PET only, intra-modal),
+                         True=T1+PET+SNP, full attention
 
         Returns:
-            pred: (B, T, D) — LatentMAE와 동일한 출력 형식
+            t1_pred:  (B, N_t1, D) — T1 reconstruction
+            pet_pred: (B, N_pet, D) — PET reconstruction
         """
-        B, T, D = tokens.shape
+        B = t1_tokens.size(0)
+        D = t1_tokens.size(2)
+        n_t1 = t1_tokens.size(1)
+        n_pet = pet_tokens.size(1)
 
-        if mod_ids is None:
-            if T != self.num_modalities:
-                raise ValueError(
-                    f"mod_ids required when T({T}) != num_modalities({self.num_modalities})"
-                )
-            mod_ids = torch.arange(T, device=tokens.device).unsqueeze(0).expand(B, T)
+        # ── Encoder input 구성 ──
+        t1_x = t1_tokens + self.mod_embed(t1_mod_ids)
+        t1_x = torch.where(t1_mask, self.mask_embed.expand_as(t1_x), t1_x)
 
-        # ── Shared encoder ──
-        x = tokens + self.mod_embed(mod_ids)
-        x = torch.where(mask, self.mask_embed.expand(B, T, D), x)
+        pet_x = pet_tokens + self.mod_embed(pet_mod_ids)
+        pet_x = torch.where(pet_mask, self.mask_embed.expand_as(pet_x), pet_x)
 
-        if cross_modal:
-            h = self.encoder(x)
-        else:
-            attn_mask = self._build_intra_modal_mask(mod_ids)
-            h = self.encoder(x, mask=attn_mask)
-
-        # ── Split decoder ──
-        if n_t1 is not None and n_pet is not None:
-            # patch / slice 모드: 토큰 수로 분할
-            h_t1  = h[:, :n_t1, :]
+        if cross_modal and snp_tokens is not None:
+            # Post-warmup: T1 + PET + SNP (SNP는 prior, masking 없음)
+            snp_x = snp_tokens + self.mod_embed(snp_mod_ids)
+            enc_input = torch.cat([t1_x, pet_x, snp_x], dim=1)
+            h = self.encoder(enc_input)
+            # T1/PET portion만 추출 (SNP는 버림)
+            h_t1 = h[:, :n_t1, :]
             h_pet = h[:, n_t1:n_t1 + n_pet, :]
-            h_snp = h[:, n_t1 + n_pet:, :]
+        else:
+            # Warmup: T1 + PET only (SNP 미참여)
+            enc_input = torch.cat([t1_x, pet_x], dim=1)
+            # block-diagonal: T1은 T1만, PET는 PET만 attend
+            all_ids = torch.cat([t1_mod_ids, pet_mod_ids], dim=1)
+            attn_mask = self._build_intra_modal_mask(all_ids)
+            h = self.encoder(enc_input, mask=attn_mask)
+            h_t1 = h[:, :n_t1, :]
+            h_pet = h[:, n_t1:, :]
 
-            pred_t1  = self.t1_pred(self.t1_decoder(h_t1))
-            pred_pet = self.pet_pred(self.pet_decoder(h_pet))
-            pred_snp = self.snp_pred(h_snp)
+        # ── Split decoder (T1/PET만 복원) ──
+        t1_pred = self.t1_pred(self.t1_decoder(h_t1))
+        pet_pred = self.pet_pred(self.pet_decoder(h_pet))
 
-            return torch.cat([pred_t1, pred_pet, pred_snp], dim=1)
-
-        # cls 모드: (B, 3, D) — 토큰 1개씩
-        pred_t1  = self.t1_pred(self.t1_decoder(h[:, :1, :]))
-        pred_pet = self.pet_pred(self.pet_decoder(h[:, 1:2, :]))
-        pred_snp = self.snp_pred(h[:, 2:, :])
-
-        return torch.cat([pred_t1, pred_pet, pred_snp], dim=1)
+        return t1_pred, pet_pred
 
     def _build_intra_modal_mask(self, mod_ids: torch.Tensor) -> torch.Tensor:
-        """
-        Block-diagonal attention mask: 동일 모달리티 내에서만 attend.
-
-        Returns:
-            (T, T) bool — True = attend 차단
-        """
-        ids = mod_ids[0]  # (T,) — batch 내 구조 동일
-        return ids.unsqueeze(0) != ids.unsqueeze(1)  # (T, T)
+        """Block-diagonal attention mask. True = attend 차단."""
+        ids = mod_ids[0]
+        return ids.unsqueeze(0) != ids.unsqueeze(1)

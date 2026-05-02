@@ -328,7 +328,7 @@ def main():
     )
 
     # warmup 전용 DataLoader: full-modal 샘플만 포함 (batch 내 missing 없음 보장)
-    full_modal_indices = ds.get_full_modal_indices()
+    full_modal_indices = ds.get_imaging_full_indices() if args.no_snp else ds.get_full_modal_indices()
     logger.info(
         f"Full-modal samples: {len(full_modal_indices)}/{len(ds)} "
         f"({100*len(full_modal_indices)/len(ds):.1f}%)  "
