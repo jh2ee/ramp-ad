@@ -33,11 +33,19 @@ Usage:
 """
 
 import gc
+import json
 import os
 import argparse
+
+import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, SubsetRandomSampler
 from torch.utils.tensorboard import SummaryWriter
+from torch.cuda.amp import autocast, GradScaler
+from sklearn.metrics import accuracy_score, roc_auc_score, f1_score
+from sklearn.linear_model import LogisticRegression
 
 from transformers import AutoTokenizer
 
@@ -58,7 +66,8 @@ from adclip.models.cross_modal_mae import CrossModalPatchMAE
 from adclip.models.multimodal import MultiModalStage2Model
 from adclip.models.checkpoints import load_pretrained
 from adclip.utils.lora import replace_linear_with_lora, apply_lora_to_bert_layers, freeze_all_params
-from adclip.train.stage2_trainer import Stage2Trainer
+from adclip.train.stage2_trainer import Stage2Trainer, dimwise_recon_loss, patch_feature_recon_loss
+from adclip.utils.losses import asymmetric_info_nce_loss
 
 
 def parse_args():
@@ -69,6 +78,8 @@ def parse_args():
 
     # ---------- 데이터/CSV ----------
     p.add_argument("--csv", type=str, required=True)
+    p.add_argument("--val-csv", type=str, default=None, help="검증 CSV")
+    p.add_argument("--test-csv", type=str, default=None, help="테스트 CSV")
     p.add_argument("--t1-col", type=str, default="t1_path")
     p.add_argument("--pet-col", type=str, default="pet_path")
     p.add_argument("--snp-col", type=str, default="snp")
@@ -135,7 +146,21 @@ def parse_args():
     p.add_argument("--recon-weight", type=float, default=1.0)
     p.add_argument("--no-recon", action="store_true")
     p.add_argument("--no-snp", action="store_true",
-                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
+                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습.")
+
+    # SupCon (optional)
+    p.add_argument("--supcon-weight", type=float, default=0.0,
+                   help="SupCon loss 가중치. 0이면 비활성화.")
+    p.add_argument("--supcon-mode", type=str, default="add", choices=["add", "replace"])
+    p.add_argument("--supcon-temperature", type=float, default=None,
+                   help="SupCon 전용 temperature. 미지정 시 --temperature 사용")
+
+    # Loss weighting
+    p.add_argument("--loss-weighting", type=str, default="fixed",
+                   choices=["fixed", "kendall", "softplus"])
+    p.add_argument("--softplus-reg", type=float, default=0.01)
+    p.add_argument("--patience", type=int, default=10,
+                   help="Early stopping patience (val-csv 미지정 시 비활성)")
 
     # Encoder / Checkpoint
     p.add_argument("--t1-ckpt", type=str, default=None)

@@ -416,6 +416,15 @@ def parse_args():
     g.add_argument("--mae-dec-depth", type=int, default=None,
                    help="LatentMAE decoder depth. 미지정 시 --mae-depth 사용")
     g.add_argument("--mae-heads", type=int, default=8, help="LatentMAE attention heads")
+    g.add_argument("--mae-type", type=str, default="latent", choices=["latent", "crossmodal"],
+                   help="latent: LatentMAE (shared enc+dec). "
+                        "crossmodal: CrossModalPatchMAE (shared enc + split dec + warmup masking).")
+    g.add_argument("--mae-dec-heads", type=int, default=None,
+                   help="CrossModalPatchMAE decoder heads (미지정 시 mae-heads)")
+    g.add_argument("--mae-dec-mlp-ratio", type=float, default=None,
+                   help="CrossModalPatchMAE decoder FFN ratio")
+    g.add_argument("--shared-decoder", action="store_true",
+                   help="CrossModalPatchMAE: T1/PET 동일 decoder (ablation)")
 
     # latent-MAE / masking
     g.add_argument("--latent-mask-ratio", type=float, default=0.3)
@@ -790,6 +799,7 @@ def main():
 
     latent_mae = None
     raw_pixel_mae = None
+    cross_modal_mae = None
     if not args.no_recon:
         if args.recon_branch == "raw":
             from adclip.models.raw_pixel_mae import RawPixelMAE
@@ -805,6 +815,23 @@ def main():
                 pet_patch_size=_get_2d_ps(pet_enc), in_chans=1,
             )
             logger.info("RawPixelMAE 생성 (raw pixel reconstruction)")
+        elif args.mae_type == "crossmodal":
+            from adclip.models.cross_modal_mae import CrossModalPatchMAE
+            num_mod = 2 if args.no_snp else 3
+            cross_modal_mae = CrossModalPatchMAE(
+                dim=args.embed_dim,
+                enc_depth=args.mae_enc_depth or args.mae_depth,
+                dec_depth=args.mae_dec_depth or args.mae_depth,
+                heads=args.mae_heads,
+                num_modalities=num_mod,
+                dec_heads=args.mae_dec_heads,
+                dec_mlp_ratio=args.mae_dec_mlp_ratio,
+                shared_decoder=args.shared_decoder,
+            )
+            logger.info(
+                f"CrossModalPatchMAE 생성 | enc={args.mae_enc_depth or args.mae_depth}  "
+                f"dec={args.mae_dec_depth or args.mae_depth}  mod={num_mod}"
+            )
         else:
             latent_mae = LatentMAE(
                 dim=args.embed_dim,
@@ -813,13 +840,14 @@ def main():
                 heads=args.mae_heads,
             )
     else:
-        logger.info("--no-recon 모드: LatentMAE 없이 contrastive + SupCon만 사용")
+        logger.info("--no-recon 모드: contrastive + SupCon만 사용")
 
     model = MultiModalStage2Model(
         t1_encoder=t1_enc, pet_encoder=pet_enc, snp_encoder=snp_enc,
         hook_layers=args.hook_layers, proj_dim=args.proj_dim,
         temperature=args.temperature, latent_mae=latent_mae,
         raw_pixel_mae=raw_pixel_mae,
+        cross_modal_mae=cross_modal_mae,
         snp_contrastive=args.snp_contrastive,
     ).to(device)
 
@@ -958,11 +986,22 @@ def main():
         f"SupCon layer: {last_hook} (weight={args.supcon_weight})"
     )
 
+    use_crossmodal_mae = (cross_modal_mae is not None)
+
     # ─────────────────────────────────────────
     # 학습 루프
     # ─────────────────────────────────────────
     for epoch in range(start_epoch, args.epochs):
         model.train()
+
+        # CrossModalPatchMAE: warmup 동안 cross-modal attention 차단
+        if use_crossmodal_mae:
+            _cm = (epoch >= args.warmup_epochs)
+            if hasattr(model, 'cross_modal_mae') and model.cross_modal_mae is not None:
+                model.cross_modal_mae._cross_modal_flag = _cm
+            mask_helper.cross_modal = _cm
+            if epoch == args.warmup_epochs:
+                logger.info("★ Cross-modal attention 활성화 (warmup 종료)")
 
         current_loader = warmup_loader if epoch < args.warmup_epochs else train_loader
         n_steps = len(current_loader)
@@ -1025,6 +1064,19 @@ def main():
                         )
                         recon_tokens = cls_tokens
                         mae_pred = None
+                    elif use_crossmodal_mae:
+                        # CrossModalPatchMAE: model.forward() 경유 (cross_modal_mae 분기)
+                        _cm = getattr(mask_helper, "cross_modal", True)
+                        if recon_branch in ("patch", "slice"):
+                            feats, recon_tokens, mae_pred = model(
+                                batch, recon_branch=recon_branch,
+                                patch_mask=input_mask, cross_modal=_cm,
+                            )
+                        else:
+                            feats, recon_tokens, mae_pred = model(
+                                batch, input_mask=input_mask,
+                                recon_branch="cls", cross_modal=_cm,
+                            )
                     elif recon_branch in ("patch", "slice"):
                         feats, cls_tokens, recon_tokens, mae_pred = supcon_forward(
                             model, batch, patch_mask=input_mask, recon_branch=recon_branch,
