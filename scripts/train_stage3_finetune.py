@@ -56,6 +56,7 @@ from adclip.models.encoders import (
     TextEncoderDNABERTLSTM,
 )
 from adclip.models.latent_mae import LatentMAE
+from adclip.models.cross_modal_mae import CrossModalPatchMAE
 from adclip.models.multimodal import MultiModalStage2Model
 from adclip.models.heads import VarLenTransformerClassifier
 from adclip.utils.lora import (
@@ -69,20 +70,23 @@ from adclip.utils.lora import (
 # ---------------------------------------------------------------------------
 # 선택적 unfreeze 유틸
 # ---------------------------------------------------------------------------
-def _insert_lora_into_mae_encoder(mae: LatentMAE, r: int, alpha: int, dropout: float):
-    """MAE encoder의 TransformerEncoderLayer FFN(linear1, linear2)에만 LoRA를 삽입.
-    nn.MultiheadAttention은 out_proj.weight를 직접 참조하므로 LoRA 치환 불가."""
-    for layer in mae.encoder.layers:
-        # FFN의 linear1, linear2만 LoRA로 교체
+def _insert_lora_into_transformer_encoder(encoder: nn.TransformerEncoder, r: int, alpha: int, dropout: float):
+    """TransformerEncoder의 FFN(linear1, linear2)에 LoRA 삽입."""
+    for layer in encoder.layers:
         layer.linear1 = LoRALinear(layer.linear1, r=r, alpha=alpha, dropout=dropout)
         layer.linear2 = LoRALinear(layer.linear2, r=r, alpha=alpha, dropout=dropout)
-    # LoRA A, B만 trainable (base는 freeze 상태 유지)
-    for mod in mae.encoder.modules():
+    for mod in encoder.modules():
         if isinstance(mod, LoRALinear):
             for p in mod.A.parameters():
                 p.requires_grad = True
             for p in mod.B.parameters():
                 p.requires_grad = True
+
+
+def _insert_lora_into_mae_encoder(mae, r: int, alpha: int, dropout: float):
+    """MAE encoder의 TransformerEncoderLayer FFN(linear1, linear2)에만 LoRA를 삽입.
+    LatentMAE / CrossModalPatchMAE 모두 지원."""
+    _insert_lora_into_transformer_encoder(mae.encoder, r=r, alpha=alpha, dropout=dropout)
     # mod_embed, mask_embed도 trainable
     for p in mae.mod_embed.parameters():
         p.requires_grad = True
@@ -99,8 +103,8 @@ def _unfreeze_enc_lora(module: nn.Module):
                 p.requires_grad = True
 
 
-def _unfreeze_mae_encoder(mae: LatentMAE):
-    """LatentMAE encoder, mod_embed, mask_embed를 전체 trainable로 설정."""
+def _unfreeze_mae_encoder(mae):
+    """LatentMAE / CrossModalPatchMAE encoder, mod_embed, mask_embed를 전체 trainable로 설정."""
     for p in mae.encoder.parameters():
         p.requires_grad = True
     for p in mae.mod_embed.parameters():
@@ -185,9 +189,15 @@ class Stage3Model(nn.Module):
         self.hook_layers = stage2.hook_layers
         self.unfreeze = unfreeze or set()
         self.cls_pool = cls_pool
+        self.use_snp = stage2.use_snp
+        self.num_modalities = num_modalities
 
         if mode == "cls_mean" and cls_pool == "learnable":
             self.mod_weight = nn.Parameter(torch.ones(num_modalities))
+
+        # MAE 객체 결정 (LatentMAE 또는 CrossModalPatchMAE)
+        self._mae = stage2.latent_mae or stage2.cross_modal_mae
+        self._mae_type = "crossmodal" if stage2.cross_modal_mae is not None else "latent"
 
         # Step 1: backbone 전체 freeze
         freeze_all_params(self.stage2)
@@ -197,12 +207,12 @@ class Stage3Model(nn.Module):
             for p in self.stage2.parameters():
                 p.requires_grad = True
         else:
-            if "lora" in self.unfreeze:
+            if "lora" in self.unfreeze and self._mae is not None:
                 _insert_lora_into_mae_encoder(
-                    self.stage2.latent_mae, r=lora_r, alpha=lora_alpha, dropout=lora_dropout,
+                    self._mae, r=lora_r, alpha=lora_alpha, dropout=lora_dropout,
                 )
-            if "mae" in self.unfreeze:
-                _unfreeze_mae_encoder(self.stage2.latent_mae)
+            if "mae" in self.unfreeze and self._mae is not None:
+                _unfreeze_mae_encoder(self._mae)
             if "enc_lora" in self.unfreeze:
                 _unfreeze_enc_lora(self.stage2)
 
@@ -220,6 +230,7 @@ class Stage3Model(nn.Module):
         """Returns: logits (B, num_classes)"""
         device = next(self.classifier.parameters()).device
         D = self.embed_dim
+        M = self.num_modalities  # 2 or 3
 
         # ---------- 1) modality encoder → tokens ----------
         with self._enc_ctx():
@@ -229,85 +240,116 @@ class Stage3Model(nn.Module):
             pet_out = self.stage2.pet_encoder(
                 batch["pet"], return_layers=self.hook_layers
             )
-            snp_out = self.stage2.snp_encoder(
-                batch["snp_input_ids"],
-                batch["snp_attention_mask"],
-                return_layers=self.hook_layers,
-            )
+            snp_out = None
+            if self.use_snp:
+                snp_out = self.stage2.snp_encoder(
+                    batch["snp_input_ids"],
+                    batch["snp_attention_mask"],
+                    return_layers=self.hook_layers,
+                )
 
         idx_last = len(self.hook_layers) - 1
-        cls_tokens = torch.stack(
-            [
-                t1_out.cls_feats[idx_last],
-                pet_out.cls_feats[idx_last],
-                snp_out.cls_feats[idx_last],
-            ],
-            dim=1,
-        )  # (B, 3, D)
+        cls_list = [t1_out.cls_feats[idx_last], pet_out.cls_feats[idx_last]]
+        missing_list = [batch["missing_t1"], batch["missing_pet"]]
+        if self.use_snp and snp_out is not None:
+            cls_list.append(snp_out.cls_feats[idx_last])
+            missing_list.append(batch["missing_snp"])
 
+        cls_tokens = torch.stack(cls_list, dim=1)  # (B, M, D)
         B = cls_tokens.size(0)
-        real_missing = torch.stack(
-            [batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]],
-            dim=1,
-        ).to(device)  # (B, 3)
+        real_missing = torch.stack(missing_list, dim=1).to(device)  # (B, M)
 
         # ---------- 2) 방법별 feature 추출 ----------
         if self.mode == "mae_encoder":
-            # stage2 --recon-branch patch와 동일한 입력 분포:
-            # patch 토큰 concat → MAE encoder만 통과 (decoder 생략)
-            # missing modality는 해당 모달 토큰 전체를 mask_embed로 치환 (random masking 없음)
             t1_patch  = t1_out.last_hidden[:, 1:, :]   # (B, N_t1, D)
             pet_patch = pet_out.last_hidden[:, 1:, :]   # (B, N_pet, D)
-            snp_seq   = snp_out.last_hidden               # (B, G, D) — CLS 없음, 전체 사용
 
             n_t1  = t1_patch.size(1)
             n_pet = pet_patch.size(1)
-            n_snp = snp_seq.size(1)
-            T = n_t1 + n_pet + n_snp
 
-            tokens = torch.cat([t1_patch, pet_patch, snp_seq], dim=1)  # (B, T, D)
+            if self._mae_type == "crossmodal":
+                # CrossModalPatchMAE: encoder만 통과 (decoder 생략)
+                mae = self._mae
+                t1_mod_ids = torch.zeros((B, n_t1), dtype=torch.long, device=device)
+                pet_mod_ids = torch.ones((B, n_pet), dtype=torch.long, device=device)
 
-            mod_ids = torch.cat([
-                torch.zeros((B, n_t1),  dtype=torch.long, device=device),
-                torch.ones( (B, n_pet), dtype=torch.long, device=device),
-                torch.full( (B, n_snp), 2, dtype=torch.long, device=device),
-            ], dim=1)  # (B, T)
+                t1_x = t1_patch + mae.mod_embed(t1_mod_ids)
+                pet_x = pet_patch + mae.mod_embed(pet_mod_ids)
 
-            # missing modality 토큰 전체를 mask_embed로 치환
-            token_missing = torch.cat([
-                real_missing[:, 0:1].expand(B, n_t1),
-                real_missing[:, 1:2].expand(B, n_pet),
-                real_missing[:, 2:3].expand(B, n_snp),
-            ], dim=1).unsqueeze(-1).expand(B, T, D)  # (B, T, D)
+                # missing modality → mask_embed로 치환
+                t1_missing_exp = batch["missing_t1"].unsqueeze(1).unsqueeze(2).expand(B, n_t1, D)
+                pet_missing_exp = batch["missing_pet"].unsqueeze(1).unsqueeze(2).expand(B, n_pet, D)
+                t1_x = torch.where(t1_missing_exp, mae.mask_embed.expand(B, n_t1, D), t1_x)
+                pet_x = torch.where(pet_missing_exp, mae.mask_embed.expand(B, n_pet, D), pet_x)
 
-            with self._mae_ctx():
-                mae = self.stage2.latent_mae
-                x = tokens + mae.mod_embed(mod_ids)
-                x = torch.where(token_missing, mae.mask_embed.expand(B, T, D), x)
-                h = mae.encoder(x)  # (B, T, D)
+                # SNP prior (post-warmup → cross_modal=True)
+                if self.use_snp and snp_out is not None:
+                    snp_tokens = snp_out.last_hidden
+                    snp_mod_ids = torch.full((B, snp_tokens.size(1)), 2, dtype=torch.long, device=device)
+                    snp_x = snp_tokens + mae.mod_embed(snp_mod_ids)
+                    enc_input = torch.cat([t1_x, pet_x, snp_x], dim=1)
+                else:
+                    enc_input = torch.cat([t1_x, pet_x], dim=1)
 
-            feat = h.mean(dim=1)  # (B, D) — 전체 토큰 mean pool
+                with self._mae_ctx():
+                    h = mae.encoder(enc_input)
+
+                # T1+PET portion만 사용 (SNP 부분 제외)
+                h = h[:, :n_t1 + n_pet, :]
+                feat = h.mean(dim=1)  # (B, D)
+
+            else:
+                # LatentMAE: patch 토큰 concat → MAE encoder
+                token_parts = [t1_patch, pet_patch]
+                mod_parts = [
+                    torch.zeros((B, n_t1), dtype=torch.long, device=device),
+                    torch.ones((B, n_pet), dtype=torch.long, device=device),
+                ]
+                missing_parts = [
+                    real_missing[:, 0:1].expand(B, n_t1),
+                    real_missing[:, 1:2].expand(B, n_pet),
+                ]
+
+                if self.use_snp and snp_out is not None:
+                    snp_seq = snp_out.last_hidden  # (B, G, D)
+                    n_snp = snp_seq.size(1)
+                    token_parts.append(snp_seq)
+                    mod_parts.append(torch.full((B, n_snp), 2, dtype=torch.long, device=device))
+                    missing_parts.append(real_missing[:, 2:3].expand(B, n_snp))
+
+                tokens = torch.cat(token_parts, dim=1)
+                mod_ids = torch.cat(mod_parts, dim=1)
+                T = tokens.size(1)
+
+                token_missing = torch.cat(missing_parts, dim=1).unsqueeze(-1).expand(B, T, D)
+
+                with self._mae_ctx():
+                    mae = self._mae
+                    x = tokens + mae.mod_embed(mod_ids)
+                    x = torch.where(token_missing, mae.mask_embed.expand(B, T, D), x)
+                    h = mae.encoder(x)
+
+                feat = h.mean(dim=1)  # (B, D)
 
         elif self.mode == "cls_mean":
             enc_needs_grad = bool({"enc_lora", "full"} & self.unfreeze)
             cls_src = cls_tokens if enc_needs_grad else cls_tokens.detach()
-            valid_mask = (~real_missing).float()  # (B, 3)
+            valid_mask = (~real_missing).float()  # (B, M)
 
             if self.cls_pool == "learnable":
-                w = torch.softmax(self.mod_weight, dim=0)       # (3,)
-                weighted = valid_mask * w.unsqueeze(0)           # (B, 3)
+                w = torch.softmax(self.mod_weight, dim=0)       # (M,)
+                weighted = valid_mask * w.unsqueeze(0)           # (B, M)
                 weighted = weighted / weighted.sum(dim=1, keepdim=True).clamp(min=1e-6)
                 feat = (cls_src * weighted.unsqueeze(-1)).sum(dim=1)  # (B, D)
             else:
-                # mean pooling
-                valid_float = valid_mask.unsqueeze(-1)           # (B, 3, 1)
+                valid_float = valid_mask.unsqueeze(-1)           # (B, M, 1)
                 denom = valid_float.sum(dim=1).clamp(min=1e-6)   # (B, 1)
                 feat = (cls_src * valid_float).sum(dim=1) / denom  # (B, D)
 
         elif self.mode == "transformer":
             enc_needs_grad = bool({"enc_lora", "full"} & self.unfreeze)
             cls_src = cls_tokens if enc_needs_grad else cls_tokens.detach()
-            valid_mask = ~real_missing  # (B, 3) bool — True = 존재
+            valid_mask = ~real_missing  # (B, M) bool — True = 존재
             return self.classifier(cls_src, valid_mask)  # (B, num_classes)
 
         else:
@@ -417,6 +459,16 @@ def parse_args():
                    help="LatentMAE decoder depth (Stage2와 동일하게). 미지정 시 --mae-depth")
     g.add_argument("--mae-heads", type=int, default=8,
                    help="LatentMAE attention heads (Stage2와 동일하게)")
+    g.add_argument("--mae-type", type=str, default="latent", choices=["latent", "crossmodal"],
+                   help="latent: LatentMAE. crossmodal: CrossModalPatchMAE (Stage2와 동일하게)")
+    g.add_argument("--mae-dec-heads", type=int, default=None,
+                   help="CrossModalPatchMAE decoder heads (미지정 시 mae-heads)")
+    g.add_argument("--mae-dec-mlp-ratio", type=float, default=None,
+                   help="CrossModalPatchMAE decoder FFN ratio")
+    g.add_argument("--shared-decoder", action="store_true",
+                   help="CrossModalPatchMAE: T1/PET 동일 decoder (Stage2와 동일하게)")
+    g.add_argument("--no-snp", action="store_true",
+                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 finetune. SNP 관련 인자 불필요.")
 
     # T1
     g.add_argument("--t1-encoder", type=str, default="biomedclip2d",
@@ -434,12 +486,12 @@ def parse_args():
     g.add_argument("--dinov2-model-name", type=str, default="facebook/dinov2-base",
                    help="DINOv2 HuggingFace model name (dinov2_2d encoder 사용 시)")
 
-    # SNP
-    g.add_argument("--snp-pt-path",      type=str, required=True)
+    # SNP (--no-snp 시 불필요)
+    g.add_argument("--snp-pt-path",      type=str, default=None)
     g.add_argument("--snp-gene-list",    type=str, default="",
                    help="콤마 구분 gene 목록. 비우면 snp-pt-path의 gene_order 사용")
-    g.add_argument("--snp-dnabert-dir",  type=str, required=True)
-    g.add_argument("--snp-dnabert-config", type=str, required=True)
+    g.add_argument("--snp-dnabert-dir",  type=str, default=None)
+    g.add_argument("--snp-dnabert-config", type=str, default=None)
     g.add_argument("--snp-from-tf",      action="store_true")
     g.add_argument("--snp-lstm-hidden-dim",  type=int, default=120)
     g.add_argument("--snp-lstm-num-layers",  type=int, default=1)
@@ -528,7 +580,14 @@ def parse_args():
     g.add_argument("--out-dir", type=str, default="./outputs_stage3")
     g.add_argument("--log-dir", type=str, default="./runs_stage3")
 
-    return p.parse_args()
+    args = p.parse_args()
+
+    if not args.no_snp:
+        for arg_name in ("snp_pt_path", "snp_dnabert_dir", "snp_dnabert_config"):
+            if getattr(args, arg_name) is None:
+                raise ValueError(f"--{arg_name.replace('_', '-')} is required (or use --no-snp)")
+
+    return args
 
 
 def _parse_gene_list(arg: str):
@@ -554,7 +613,8 @@ def _resolve_gene_list(snp_gene_list_arg: str, snp_pt_path: str):
 # Stage2 모델 구조 재현 + checkpoint 로드
 # ---------------------------------------------------------------------------
 def _build_encoders(args, num_genes):
-    """T1, PET, SNP encoder 구조를 생성한다. (가중치 로드는 별도)"""
+    """T1, PET, SNP encoder 구조를 생성한다. (가중치 로드는 별도)
+    --no-snp 시 snp_enc=None 반환."""
     # --- T1 encoder ---
     if args.t1_encoder == "distanceloss3d":
         t1_enc = ImageEncoderDistanceLoss3D(
@@ -606,18 +666,20 @@ def _build_encoders(args, num_genes):
         )
 
     # --- SNP encoder ---
-    snp_enc = TextEncoderDNABERTLSTM(
-        bert_ckpt_dir=args.snp_dnabert_dir,
-        bert_config_path=args.snp_dnabert_config,
-        bert_from_tf=args.snp_from_tf,
-        hidden_dim=args.snp_lstm_hidden_dim,
-        n_layers=args.snp_lstm_num_layers,
-        drop_prob=args.snp_lstm_dropout,
-        out_dim=args.embed_dim,
-        lstm_ckpt_path=args.snp_lstm_ckpt if not args.stage2_ckpt else None,
-        gene_chunk_size=args.snp_gene_chunk,
-        num_genes=num_genes,
-    )
+    snp_enc = None
+    if not args.no_snp:
+        snp_enc = TextEncoderDNABERTLSTM(
+            bert_ckpt_dir=args.snp_dnabert_dir,
+            bert_config_path=args.snp_dnabert_config,
+            bert_from_tf=args.snp_from_tf,
+            hidden_dim=args.snp_lstm_hidden_dim,
+            n_layers=args.snp_lstm_num_layers,
+            drop_prob=args.snp_lstm_dropout,
+            out_dim=args.embed_dim,
+            lstm_ckpt_path=args.snp_lstm_ckpt if not args.stage2_ckpt else None,
+            gene_chunk_size=args.snp_gene_chunk,
+            num_genes=num_genes,
+        )
     return t1_enc, pet_enc, snp_enc
 
 
@@ -659,21 +721,38 @@ def build_stage2_model(args, num_genes, device):
                     r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
                 )
 
-        freeze_all_params(snp_enc)
-        if "snp" not in frozen_encs:
-            apply_lora_to_bert_layers(
-                snp_enc.model,
-                layers_1based=lora_layers_1based,
-                r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
-            )
+        if snp_enc is not None:
+            freeze_all_params(snp_enc)
+            if "snp" not in frozen_encs:
+                apply_lora_to_bert_layers(
+                    snp_enc.model,
+                    layers_1based=lora_layers_1based,
+                    r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
+                )
 
-    # --- Latent MAE ---
-    latent_mae = LatentMAE(
-        dim=args.embed_dim,
-        enc_depth=args.mae_enc_depth or args.mae_depth,
-        dec_depth=args.mae_dec_depth or args.mae_depth,
-        heads=args.mae_heads,
-    )
+    # --- MAE 생성 (mae_type에 따라 분기) ---
+    latent_mae = None
+    cross_modal_mae = None
+
+    if args.mae_type == "crossmodal":
+        num_mod = 2 if args.no_snp else 3
+        cross_modal_mae = CrossModalPatchMAE(
+            dim=args.embed_dim,
+            enc_depth=args.mae_enc_depth or args.mae_depth,
+            dec_depth=args.mae_dec_depth or args.mae_depth,
+            heads=args.mae_heads,
+            num_modalities=num_mod,
+            dec_heads=args.mae_dec_heads,
+            dec_mlp_ratio=args.mae_dec_mlp_ratio,
+            shared_decoder=args.shared_decoder,
+        )
+    else:
+        latent_mae = LatentMAE(
+            dim=args.embed_dim,
+            enc_depth=args.mae_enc_depth or args.mae_depth,
+            dec_depth=args.mae_dec_depth or args.mae_depth,
+            heads=args.mae_heads,
+        )
 
     # --- MultiModalStage2Model 조립 ---
     stage2 = MultiModalStage2Model(
@@ -684,8 +763,9 @@ def build_stage2_model(args, num_genes, device):
         proj_dim=256,
         temperature=0.07,
         latent_mae=latent_mae,
+        cross_modal_mae=cross_modal_mae,
         embed_dim=args.embed_dim,
-        snp_contrastive=args.snp_contrastive,
+        snp_contrastive=args.snp_contrastive if not args.no_snp else False,
     )
 
     # --- Checkpoint 로드 ---
@@ -733,9 +813,14 @@ def main():
     pet_img_size = tuple(args.pet_img_size)
 
     # ---- gene list ----
-    snp_gene_list = _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
-    num_genes = len(snp_gene_list)
-    logger.info(f"Gene list: {num_genes}개 — {snp_gene_list[:5]}...")
+    if args.no_snp:
+        snp_gene_list = []
+        num_genes = 0
+        logger.info("--no-snp: SNP modality 제거, 2-modality(T1+PET) finetune")
+    else:
+        snp_gene_list = _resolve_gene_list(args.snp_gene_list, args.snp_pt_path)
+        num_genes = len(snp_gene_list)
+        logger.info(f"Gene list: {num_genes}개 — {snp_gene_list[:5]}...")
 
     # ---- dataset / dataloader ----
     xform = build_monai_transforms(
@@ -745,7 +830,7 @@ def main():
         apply_pet_transform=False,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(args.snp_dnabert_dir)
+    tokenizer = AutoTokenizer.from_pretrained(args.snp_dnabert_dir) if not args.no_snp else None
     collate_fn = build_collate_fn(
         tokenizer,
         max_gene_len=args.snp_max_gene_len,
@@ -754,16 +839,19 @@ def main():
         num_genes=num_genes,
     )
 
-    train_ds = MultiModalCSVDataset(
-        csv_path=args.train_csv,
-        t1_col=args.t1_col,
-        pet_col=args.pet_col,
-        snp_col=args.snp_col,
-        label_col=args.label_col,
-        snp_pt_path=args.snp_pt_path,
-        snp_gene_list=snp_gene_list,
-        transform=xform,
-    )
+    def _make_dataset(csv_path):
+        return MultiModalCSVDataset(
+            csv_path=csv_path,
+            t1_col=args.t1_col,
+            pet_col=args.pet_col,
+            snp_col=None if args.no_snp else args.snp_col,
+            label_col=args.label_col,
+            snp_pt_path=None if args.no_snp else args.snp_pt_path,
+            snp_gene_list=snp_gene_list,
+            transform=xform,
+        )
+
+    train_ds = _make_dataset(args.train_csv)
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True,
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
@@ -771,16 +859,7 @@ def main():
 
     val_loader = None
     if args.val_csv:
-        val_ds = MultiModalCSVDataset(
-            csv_path=args.val_csv,
-            t1_col=args.t1_col,
-            pet_col=args.pet_col,
-            snp_col=args.snp_col,
-            label_col=args.label_col,
-            snp_pt_path=args.snp_pt_path,
-            snp_gene_list=snp_gene_list,
-            transform=xform,
-        )
+        val_ds = _make_dataset(args.val_csv)
         val_loader = DataLoader(
             val_ds, batch_size=args.batch_size, shuffle=False,
             num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
@@ -788,13 +867,7 @@ def main():
 
     test_loader = None
     if args.test_csv:
-        test_ds = MultiModalCSVDataset(
-            csv_path=args.test_csv,
-            t1_col=args.t1_col, pet_col=args.pet_col, snp_col=args.snp_col,
-            label_col=args.label_col,
-            snp_pt_path=args.snp_pt_path, snp_gene_list=snp_gene_list,
-            transform=xform,
-        )
+        test_ds = _make_dataset(args.test_csv)
         test_loader = DataLoader(
             test_ds, batch_size=args.batch_size, shuffle=False,
             num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
@@ -804,10 +877,11 @@ def main():
     stage2 = build_stage2_model(args, num_genes, device)
 
     # ---- Classifier 생성 ----
+    num_mod = 2 if args.no_snp else 3
     if args.classifier_mode == "transformer":
         classifier = VarLenTransformerClassifier(
             embed_dim=args.embed_dim,
-            num_modalities=3,
+            num_modalities=num_mod,
             num_classes=args.num_classes,
             depth=args.tf_cls_depth,
             num_heads=args.tf_cls_heads,
@@ -838,6 +912,7 @@ def main():
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         cls_pool=args.cls_pool,
+        num_modalities=num_mod,
     ).to(device)
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -924,6 +999,10 @@ def main():
             for k, v in batch.items():
                 if torch.is_tensor(v):
                     batch[k] = v.to(device)
+
+            if args.no_snp:
+                B = batch["t1"].size(0)
+                batch.setdefault("missing_snp", torch.zeros(B, dtype=torch.bool, device=device))
 
             with torch.cuda.amp.autocast(enabled=args.amp):
                 logits = model(batch)
