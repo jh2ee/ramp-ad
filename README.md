@@ -136,6 +136,8 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supcon.py \
 |------|------|
 | `--recon-branch cls` | CLS 토큰 3개만 복원 (dimension-wise masking). 가볍고 빠름 |
 | `--recon-branch patch` | 전체 patch + SNP 시퀀스 복원 (token-wise masking). 더 풍부한 표현 학습 |
+| `--recon-branch slice` | per-slice patch token 복원. 2D encoder에서 slice별 토큰을 직접 사용 |
+| `--recon-branch raw` | per-slice raw pixel patch 복원. 2D encoder 전용 |
 | `--no-recon` | MAE 비활성화 → **contrastive-only** 모드 |
 
 #### Contrastive 모드
@@ -144,6 +146,21 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supcon.py \
 |------|------|
 | (기본) | T1-PET 페어만 contrastive learning |
 | `--snp-contrastive` | SNP도 contrastive에 포함 → T1-PET, T1-SNP, PET-SNP 3쌍 |
+
+#### Modality Ablation
+
+| 옵션 | 설명 |
+|------|------|
+| `--no-snp` | SNP를 완전히 제거하고 T1+PET 2-modality로 학습 |
+
+#### MAE Variant
+
+| 옵션 | 설명 |
+|------|------|
+| `--mae-type latent` | 기본 LatentMAE (shared encoder + shared decoder) |
+| `--mae-type crossmodal` | `train_stage2_multimodal_supcon.py` / `train_stage3_finetune.py`에서 지원. Shared encoder + split decoder 구조의 `CrossModalPatchMAE` |
+| `--shared-decoder` | crossmodal 모드에서 T1/PET decoder 공유 |
+| `--mae-dec-heads`, `--mae-dec-mlp-ratio` | crossmodal decoder 구조 세부 조정 |
 
 #### SupCon 모드 (`--supcon-mode`, supcon 스크립트 전용)
 
@@ -233,6 +250,8 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
 
 > **중요**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r`, `--lora-alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-depth` 등은 Stage2 학습 시와 **동일하게** 설정해야 checkpoint 로딩이 성공한다.
 
+추가로 crossmodal / ablation 실험을 불러올 때는 `--mae-type`, `--mae-dec-heads`, `--mae-dec-mlp-ratio`, `--shared-decoder`, `--no-snp`도 Stage2와 맞춰야 한다.
+
 ### Stage 3 모드 옵션
 
 #### Classifier 모드 (`--classifier-mode`)
@@ -241,13 +260,15 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
 |------|------|------|
 | `mae_encoder` | patch tokens → MAE encoder → mean pool → MLP | MAE cross-modal attention으로 fusion. **기본값** |
 | `cls_mean` | modality CLS tokens → pooling → MLP | 단순 CLS 집약. 더 가벼움 |
+| `transformer` | modality CLS tokens → small Transformer → masked mean pool → Linear | missing modality를 key padding mask로 제외 |
 
 #### MLP Head (`--mlp-hidden-dim`)
 
 | 값 | 구조 | 용도 |
 |----|------|------|
 | `0` | Linear(768 → 1) | **Linear probing** |
-| `256` (기본) | Linear(768→256) → GELU → Dropout → Linear(256→1) | **MLP head** |
+| `256` (기본) | Linear(768→256) → LN → GELU → Dropout → Linear(256→1) | 1-hidden MLP |
+| `512 256` | Linear(768→512) → LN → GELU → Dropout → Linear(512→256) → LN → GELU → Dropout → Linear(256→1) | multi-hidden MLP |
 
 #### Unfreeze 전략 (`--unfreeze`)
 
@@ -266,22 +287,43 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
 --unfreeze lora enc_lora     # MAE LoRA + encoder LoRA
 ```
 
+#### Transformer Classifier (`--classifier-mode transformer`)
+
+```bash
+--tf-cls-depth 2
+--tf-cls-heads 4
+--tf-cls-mlp-ratio 4.0
+--tf-cls-drop 0.1
+```
+
 ---
 
 ## Visualization
 
-### 독립 t-SNE 시각화
+### t-SNE / UMAP 시각화
 
 Stage2 checkpoint의 representation quality를 확인. 색상=disease class, 마커=modality.
 
 ```bash
-python scripts/visualize_tsne.py \
+python scripts/visualize.py \
   --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
   --csv data_split/adnc_5fold/fold0_val.csv \
   --snp-pt-path /path/to/10gene.pt \
   --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
   --snp-dnabert-config /path/to/bert-config-4/config.json \
   --gpu 0
+```
+
+### Representation Quality / Local Consistency 평가
+
+```bash
+python scripts/evaluate_representation.py \
+  --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
+  --csv data_split/adnc_5fold/fold0_test.csv \
+  --snp-pt-path /path/to/10gene.pt \
+  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
+  --snp-dnabert-config /path/to/bert-config-4/config.json \
+  --gpu 0 --amp
 ```
 
 ---
@@ -315,31 +357,86 @@ ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 
 ---
 
-## Checkpoint 구조
+## Checkpoints And Outputs
 
-### Stage 2
+### 파일명 규칙
+
+| 스크립트 | Best checkpoint | 추가 산출물 |
+|---------|-----------------|-------------|
+| `train_stage2_multimodal.py` | `best_stage2.pt` | `latest_stage2.pt`, `stage2_epochXXX.pt` |
+| `train_stage2_multimodal_supervised.py` | `best_stage2_sup.pt` | `latest_stage2_sup.pt`, `last_stage2_sup.pt`, `test_result.json` |
+| `train_stage2_multimodal_supcon.py` | `best_auc_stage2_supcon.pt`, `best_acc_stage2_supcon.pt` | `latest_stage2_supcon.pt`, `last_stage2_supcon.pt`, `test_result.json` |
+| `train_stage3_finetune.py` | `best_auc_stage3.pt`, `best_acc_stage3.pt` | `last_stage3.pt`, `test_result.json` |
+
+### 공통 checkpoint payload
 
 ```python
 {
     "epoch": int,
-    "model": state_dict,           # MultiModalStage2Model
-    "classifier": state_dict,      # (supervised only)
+    "model": state_dict,
     "optim": optimizer_state,
-    "best_auc": float,             # (supcon: linear probe AUC)
-    "best_acc": float,             # (supcon: linear probe ACC)
-    "args": dict
+    "args": dict,
+    ...
 }
 ```
 
-### Stage 3
+- supervised / stage3 계열은 `classifier` state_dict가 추가된다.
+- supcon 계열은 `best_auc`, `best_acc`, `probe_auc`, `probe_acc` 같은 linear-probe 메타데이터가 추가된다.
+- stage3 계열은 `val_auc`, `val_acc`를 함께 저장한다.
 
-```python
+### Test 결과 JSON 형식
+
+`train_stage2_multimodal_supervised.py`:
+
+```json
 {
-    "epoch": int,
-    "model": state_dict,           # Stage3Model (Stage2 backbone + classifier)
-    "classifier": state_dict,
-    "val_auc": float,
-    "val_acc": float,
-    "args": dict
+  "test_loss": 0.0,
+  "test_acc": 0.0,
+  "test_auc": 0.0,
+  "test_f1": 0.0
+}
+```
+
+`train_stage2_multimodal_supcon.py`:
+
+```json
+{
+  "best_auc": {
+    "test_acc": 0.0,
+    "test_auc": 0.0,
+    "test_f1": 0.0
+  },
+  "best_acc": {
+    "test_acc": 0.0,
+    "test_auc": 0.0,
+    "test_f1": 0.0
+  }
+}
+```
+
+`train_stage3_finetune.py`:
+
+```json
+{
+  "best_auc": {
+    "test_loss": 0.0,
+    "test_acc": 0.0,
+    "test_auc": 0.0,
+    "test_bacc": 0.0,
+    "test_sen": 0.0,
+    "test_spe": 0.0,
+    "test_f1": 0.0,
+    "best_epoch": 0
+  },
+  "best_acc": {
+    "test_loss": 0.0,
+    "test_acc": 0.0,
+    "test_auc": 0.0,
+    "test_bacc": 0.0,
+    "test_sen": 0.0,
+    "test_spe": 0.0,
+    "test_f1": 0.0,
+    "best_epoch": 0
+  }
 }
 ```
