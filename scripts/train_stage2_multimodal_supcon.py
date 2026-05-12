@@ -975,6 +975,7 @@ def main():
 
     best_auc_ckpt_path = os.path.join(args.out_dir, "best_auc_stage2_supcon.pt")
     best_acc_ckpt_path = os.path.join(args.out_dir, "best_acc_stage2_supcon.pt")
+    best_ckpt_path = os.path.join(args.out_dir, "best_loss_stage2_supcon.pt")
     latest_ckpt_path = os.path.join(args.out_dir, "latest_stage2_supcon.pt")
     if not args.resume:
         best_auc = -1.0

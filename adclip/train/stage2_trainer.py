@@ -648,6 +648,250 @@ class Stage2Trainer(BaseTrainer):
     # Visualization
     # ──────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _unpatchify_2d(
+        patches: torch.Tensor,
+        patch_size: int,
+        out_hw,
+        in_chans: int = 1,
+    ) -> torch.Tensor:
+        """
+        Flatten된 2D patch tensor를 다시 이미지로 복원한다.
+
+        Args:
+            patches: (N, patch_dim)
+            patch_size: 2D square patch size
+            out_hw: 원본 (H, W). patchify와 동일하게 나누어떨어지는 영역만 사용
+        Returns:
+            (C, H_trim, W_trim)
+        """
+        if patches.dim() != 2:
+            raise ValueError(f"patches must be 2D, got shape={tuple(patches.shape)}")
+
+        H, W = int(out_hw[0]), int(out_hw[1])
+        p = int(patch_size)
+        H_trim = (H // p) * p
+        W_trim = (W // p) * p
+        gh, gw = H_trim // p, W_trim // p
+        expected = gh * gw
+        if patches.size(0) != expected:
+            raise ValueError(
+                f"patch count mismatch: got {patches.size(0)}, expected {expected} "
+                f"for out_hw={out_hw}, patch_size={patch_size}"
+            )
+
+        x = patches.reshape(gh, gw, p, p, in_chans)
+        x = x.permute(4, 0, 2, 1, 3).reshape(in_chans, H_trim, W_trim)
+        return x
+
+    @staticmethod
+    def _denormalize_raw_patch_prediction(
+        pred: torch.Tensor,
+        raw_target: torch.Tensor,
+        per_patch_norm: bool,
+    ) -> torch.Tensor:
+        if not per_patch_norm:
+            return pred
+        mean = raw_target.mean(dim=-1, keepdim=True)
+        var = raw_target.var(dim=-1, keepdim=True)
+        return pred * (var + 1e-6).sqrt() + mean
+
+    def _build_raw_recon_panel(
+        self,
+        model,
+        batch: Dict[str, torch.Tensor],
+        mae_output: Dict[str, torch.Tensor],
+        sample_idx: int,
+        mod_key: str,
+    ):
+        from adclip.models.raw_pixel_mae import RawPixelMAE
+
+        if mod_key not in ("t1", "pet"):
+            raise ValueError(f"Unsupported modality for raw recon panel: {mod_key}")
+
+        img = batch[mod_key][sample_idx].detach()
+        n_slices = int(img.size(1))
+        patch_size = (
+            model.raw_pixel_mae.t1_patch_size
+            if mod_key == "t1" else model.raw_pixel_mae.pet_patch_size
+        )
+
+        all_masks = mae_output[f"{mod_key}_mask"]
+        slice_masks = all_masks[sample_idx * n_slices:(sample_idx + 1) * n_slices]
+        slice_idx = int(slice_masks.float().sum(dim=1).argmax().item())
+
+        slice_img = img[:, slice_idx, :, :].unsqueeze(0).float()
+        raw_target = RawPixelMAE.patchify(slice_img, patch_size)[0].float()
+        pred_norm = mae_output[f"{mod_key}_pred"][sample_idx * n_slices + slice_idx].detach().float()
+        pred = self._denormalize_raw_patch_prediction(
+            pred_norm,
+            raw_target,
+            per_patch_norm=model.raw_pixel_mae.per_patch_norm,
+        )
+        patch_mask = slice_masks[slice_idx].detach().bool()
+
+        recon = torch.where(patch_mask.unsqueeze(-1), pred, raw_target)
+        diff = (recon - raw_target).abs() * patch_mask.unsqueeze(-1).float()
+
+        target_img = self._unpatchify_2d(raw_target, patch_size, slice_img.shape[-2:], int(slice_img.size(1)))
+        recon_img = self._unpatchify_2d(recon, patch_size, slice_img.shape[-2:], int(slice_img.size(1)))
+        diff_img = self._unpatchify_2d(diff, patch_size, slice_img.shape[-2:], int(slice_img.size(1)))
+
+        masked_ratio = float(patch_mask.float().mean().item())
+        masked_mae = float((pred[patch_mask] - raw_target[patch_mask]).abs().mean().item()) if patch_mask.any() else 0.0
+
+        return {
+            "name": mod_key.upper(),
+            "slice_idx": slice_idx,
+            "masked_ratio": masked_ratio,
+            "masked_mae": masked_mae,
+            "target": target_img[0].cpu().numpy(),
+            "recon": recon_img[0].cpu().numpy(),
+            "diff": diff_img[0].cpu().numpy(),
+        }
+
+    def _vis_raw_reconstruction(
+        self,
+        model,
+        loader,
+        epoch: int,
+        vis_dir: str,
+    ):
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            return
+
+        if (
+            not self.use_recon
+            or getattr(self, "recon_branch", "cls") != "raw"
+            or not hasattr(model, "raw_pixel_mae")
+            or model.raw_pixel_mae is None
+        ):
+            return
+
+        use_snp = getattr(self, "use_snp", True)
+        was_training = model.training
+        vis_rows = None
+        vis_ratio = None
+        vis_ptid = ""
+        vis_sample_idx = None
+
+        model.eval()
+        with torch.no_grad():
+            for batch in loader:
+                for k, v in batch.items():
+                    if torch.is_tensor(v):
+                        batch[k] = v.to(self.device)
+
+                B = batch["t1"].size(0)
+                if not use_snp:
+                    batch.setdefault("missing_snp", torch.zeros(B, dtype=torch.bool, device=self.device))
+                    batch.setdefault("snp_input_ids", torch.zeros(B, 0, dtype=torch.long, device=self.device))
+                    batch.setdefault("snp_attention_mask", torch.zeros(B, 0, dtype=torch.long, device=self.device))
+
+                valid_pair = (~batch["missing_t1"]) & (~batch["missing_pet"])
+                if not bool(valid_pair.any()):
+                    continue
+
+                try:
+                    t1_in, pet_in, _, _, _, ratio = self._build_raw_token_masks(model, batch, epoch)
+                    with autocast(enabled=self.amp):
+                        _, _, mae_output = model(
+                            batch,
+                            recon_branch="raw",
+                            t1_token_mask=t1_in,
+                            pet_token_mask=pet_in,
+                        )
+                except Exception as e:
+                    self.logger.warning(f"[vis] raw reconstruction forward 오류 건너뜀: {e}")
+                    continue
+
+                D_t1 = batch["t1"].size(2)
+                D_pet = batch["pet"].size(2)
+                cand_idx = torch.nonzero(valid_pair, as_tuple=False).flatten()
+                best_score = -1
+                sample_idx = int(cand_idx[0].item())
+                for idx in cand_idx.tolist():
+                    t1_score = int(mae_output["t1_mask"][idx * D_t1:(idx + 1) * D_t1].sum().item())
+                    pet_score = int(mae_output["pet_mask"][idx * D_pet:(idx + 1) * D_pet].sum().item())
+                    if (t1_score + pet_score) > best_score:
+                        best_score = t1_score + pet_score
+                        sample_idx = idx
+
+                try:
+                    vis_rows = [
+                        self._build_raw_recon_panel(model, batch, mae_output, sample_idx, "t1"),
+                        self._build_raw_recon_panel(model, batch, mae_output, sample_idx, "pet"),
+                    ]
+                except Exception as e:
+                    self.logger.warning(f"[vis] raw reconstruction panel 생성 실패: {e}")
+                    continue
+
+                vis_ratio = float(ratio)
+                vis_sample_idx = sample_idx
+                ptids = batch.get("ptid", None)
+                if ptids is not None and len(ptids) > sample_idx:
+                    vis_ptid = str(ptids[sample_idx])
+                break
+
+        if was_training:
+            model.train()
+
+        if vis_rows is None:
+            self.logger.warning("[vis] raw reconstruction 시각화용 valid T1/PET sample을 찾지 못했습니다.")
+            return
+
+        fig, axes = plt.subplots(len(vis_rows), 3, figsize=(10, 6))
+        if len(vis_rows) == 1:
+            axes = np.expand_dims(axes, axis=0)
+
+        for row_idx, row in enumerate(vis_rows):
+            base_vals = np.concatenate([row["target"].ravel(), row["recon"].ravel()])
+            vmin = float(np.percentile(base_vals, 1))
+            vmax = float(np.percentile(base_vals, 99))
+            if not np.isfinite(vmin) or not np.isfinite(vmax) or vmin == vmax:
+                vmin = float(base_vals.min())
+                vmax = float(base_vals.max() + 1e-6)
+            diff_max = float(np.percentile(row["diff"], 99)) if np.any(row["diff"] > 0) else 1e-6
+
+            panels = [
+                (row["target"], "Target", "gray", vmin, vmax),
+                (row["recon"], "Pred(masked)", "gray", vmin, vmax),
+                (row["diff"], "Abs Diff(masked)", "inferno", 0.0, diff_max),
+            ]
+            for col_idx, (img, title, cmap, pmin, pmax) in enumerate(panels):
+                ax = axes[row_idx, col_idx]
+                ax.imshow(img, cmap=cmap, vmin=pmin, vmax=pmax)
+                ax.set_title(title, fontsize=9)
+                ax.axis("off")
+
+            axes[row_idx, 0].set_ylabel(
+                f"{row['name']} | slice={row['slice_idx']}\n"
+                f"mask={row['masked_ratio']:.2f}  mae={row['masked_mae']:.4f}",
+                fontsize=9,
+            )
+
+        title = f"Raw reconstruction epoch={epoch}"
+        if vis_ptid:
+            title += f" | ptid={vis_ptid}"
+        if vis_sample_idx is not None:
+            title += f" | batch_idx={vis_sample_idx}"
+        if vis_ratio is not None:
+            title += f" | mask_ratio={vis_ratio:.3f}"
+        fig.suptitle(title, fontsize=10)
+        plt.tight_layout(rect=(0, 0, 1, 0.96))
+
+        path = os.path.join(vis_dir, f"raw_recon_epoch{epoch:04d}.png")
+        fig.savefig(path, dpi=120, bbox_inches="tight")
+        if self.writer is not None:
+            import torchvision.transforms.functional as TF
+            import PIL.Image as PILImage
+            img = PILImage.open(path).convert("RGB")
+            self.writer.add_image("vis/raw_recon", TF.to_tensor(img), epoch)
+        plt.close(fig)
+        self.logger.info(f"[vis] raw reconstruction 저장 → {path}")
+
     def _collect_features(self, model, loader, n_samples: int):
         """
         loader를 순회하며 모든 hook layer의 projection features + 메타 정보를 수집한다.
@@ -739,6 +983,7 @@ class Stage2Trainer(BaseTrainer):
         3. t-SNE (modality)  : T1(●)/PET(▲) 색상, 매칭 쌍 연결선
         [추가 보조 정보]
         4. Feature norm      : representation collapse 감지
+        5. Raw reconstruction: recon_branch='raw'일 때 target / prediction / diff panel 저장
         """
         try:
             import matplotlib
@@ -803,6 +1048,12 @@ class Stage2Trainer(BaseTrainer):
         if self.writer is not None:
             self.writer.add_scalar("vis/t1_feat_norm",  t1_norm,  epoch)
             self.writer.add_scalar("vis/pet_feat_norm", pet_norm, epoch)
+            self.writer.flush()
+
+        if self.use_recon and self.recon_branch == "raw":
+            self._vis_raw_reconstruction(model, loader, epoch, vis_dir)
+
+        if self.writer is not None:
             self.writer.flush()
 
     @staticmethod
