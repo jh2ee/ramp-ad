@@ -570,6 +570,9 @@ def parse_args():
                    help="Early stopping patience (val-csv 미지정 시 비활성)")
     g.add_argument("--test-only",    action="store_true",
                    help="학습 없이 best_stage3.pt 로드 후 test-csv 평가만 수행")
+    g.add_argument("--init-ckpt", type=str, default=None,
+                   help="stage3 ckpt로 모델 전체(backbone+classifier) 초기화 (transfer용). "
+                        "stage2-ckpt 로드 후 덮어쓰므로 같은 아키텍처 필요. strict=False.")
 
     # ================================================================
     # [6] 런타임
@@ -914,6 +917,14 @@ def main():
         cls_pool=args.cls_pool,
         num_modalities=num_mod,
     ).to(device)
+
+    if args.init_ckpt:
+        init_state = torch.load(args.init_ckpt, map_location="cpu")
+        missing, unexpected = model.load_state_dict(init_state["model"], strict=False)
+        logger.info(f"[init-ckpt] loaded from {args.init_ckpt}  "
+                    f"missing={len(missing)}, unexpected={len(unexpected)}")
+        if missing:
+            logger.info(f"  missing keys: {missing[:10]}{'...' if len(missing)>10 else ''}")
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
