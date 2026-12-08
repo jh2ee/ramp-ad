@@ -63,11 +63,16 @@ class ImageEncoderViT3D(nn.Module):
             mlp_ratio=mlp_ratio,
         )
 
+    def enable_grad_checkpointing(self):
+        self.vit.use_grad_ckpt = True
+
     def forward(self, x: torch.Tensor, return_layers: List[int],
-                return_patch_at: Optional[int] = None):
+                return_patch_at: Optional[int] = None,
+                return_slices: bool = False):
         """
         return_layers: 1-based 인덱스(예: 6,9,12)
         return_patch_at: 해당 레이어의 전체 patch 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
+        return_slices: 3D ViT는 slice 개념이 없어 무시 (biomedclip2d 호환용)
         """
         last, hiddens = self.vit(x, return_hidden_states=True)  # hiddens: depth개의 리스트, 각 (B,N,D)
 

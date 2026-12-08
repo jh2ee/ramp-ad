@@ -71,7 +71,7 @@ from adclip.utils.lora import (
     freeze_all_params,
 )
 from adclip.train.stage2_trainer import Stage2Trainer, dimwise_recon_loss
-from adclip.utils.losses import asymmetric_info_nce_loss
+from adclip.utils.losses import asymmetric_info_nce_loss, modality_identity_supcon_loss
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -425,6 +425,18 @@ def parse_args():
                    help="CrossModalPatchMAE decoder FFN ratio")
     g.add_argument("--shared-decoder", action="store_true",
                    help="CrossModalPatchMAE: T1/PET 동일 decoder (ablation)")
+    g.add_argument("--mae-dec-pos-embed", action="store_true",
+                   help="CrossModalPatchMAE: decoder 입력 전 sin/cos positional embedding 재주입. "
+                        "기본 False(기존 0504 동작 유지). True로 켜면 vanilla MAE(He et al. 2022) 방식으로 "
+                        "masked 위치에 명시적 위치 신호 제공.")
+    # ── Decoder design ablation (A/B/C) ──
+    g.add_argument("--decoder-context", type=str, default="own", choices=["own", "full"],
+                   help="own=각 decoder가 자기 modality subsequence만 (A). "
+                        "full=decoder가 전체 encoded 시퀀스를 봄 (B/C, MultiMAE/CAV-MAE style).")
+    g.add_argument("--decoder-arch", type=str, default="split", choices=["split", "joint"],
+                   help="split=T1/PET 별도 decoder (A/B). joint=단일 decoder + per-modality head (C).")
+    g.add_argument("--dec-mod-embed", action="store_true",
+                   help="decoder 입력에 modality embedding 재주입 (B/C 권장).")
 
     # latent-MAE / masking
     g.add_argument("--latent-mask-ratio", type=float, default=0.3)
@@ -442,6 +454,12 @@ def parse_args():
     g.add_argument("--snp-contrastive", action="store_true")
 
     g.add_argument("--contrastive-weights", type=float, nargs="+", default=[0.01, 0.05, 0.1])
+    g.add_argument("--inter-modal-cl-weight", type=float, default=0.0,
+                   help="Inter-modal consistency CL (same modality → positive). "
+                        "SupCon with modality identity as label. Applied per hook layer. "
+                        "0 = disabled (default).")
+    g.add_argument("--inter-modal-cl-temperature", type=float, default=0.07,
+                   help="Temperature for inter-modal consistency CL (default: 0.07).")
     g.add_argument("--supcon-weight", type=float, default=1.0,
                    help="SupCon loss 가중치. 마지막 hook layer에서 적용")
     g.add_argument("--supcon-mode", type=str, default="add", choices=["add", "replace"],
@@ -450,6 +468,10 @@ def parse_args():
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
                    help="LatentMAE를 생성하지 않고 contrastive + SupCon만 사용")
+    g.add_argument("--detach-recon-target", action="store_true",
+                   help="LatentMAE / CrossModalPatchMAE에서 reconstruction target에 stop-gradient 적용. "
+                        "encoder gradient는 decoder input 경로로 유지되며, representation collapse 방지. "
+                        "RawPixelMAE / PatchFeatureMAE는 이미 detach되어 있어 영향 없음. 기본 False(기존 동작).")
     g.add_argument("--no-snp", action="store_true",
                    help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
 
@@ -834,10 +856,17 @@ def main():
                 dec_heads=args.mae_dec_heads,
                 dec_mlp_ratio=args.mae_dec_mlp_ratio,
                 shared_decoder=args.shared_decoder,
+                use_dec_pos_embed=args.mae_dec_pos_embed,
+                decoder_context=args.decoder_context,
+                decoder_arch=args.decoder_arch,
+                dec_mod_embed=args.dec_mod_embed,
             )
             logger.info(
                 f"CrossModalPatchMAE 생성 | enc={args.mae_enc_depth or args.mae_depth}  "
-                f"dec={args.mae_dec_depth or args.mae_depth}  mod={num_mod}"
+                f"dec={args.mae_dec_depth or args.mae_depth}  mod={num_mod}  "
+                f"dec_pos_embed={args.mae_dec_pos_embed}  "
+                f"context={args.decoder_context}  arch={args.decoder_arch}  "
+                f"dec_mod_embed={args.dec_mod_embed}"
             )
         else:
             latent_mae = LatentMAE(
@@ -856,6 +885,7 @@ def main():
         raw_pixel_mae=raw_pixel_mae,
         cross_modal_mae=cross_modal_mae,
         snp_contrastive=args.snp_contrastive,
+        detach_recon_target=args.detach_recon_target,
     ).to(device)
 
     # ─────────────────────────────────────────
@@ -1099,10 +1129,14 @@ def main():
                 # ── Contrastive loss ──
                 c_loss = torch.tensor(0.0, device=device)
                 supcon_loss_val = torch.tensor(0.0, device=device)
+                inter_modal_loss_val = torch.tensor(0.0, device=device)
                 valid_t1 = ~batch["missing_t1"]
                 valid_pet = ~batch["missing_pet"]
+                if args.snp_contrastive:
+                    _valid_snp_batch = ~batch["missing_snp"]
                 labels = batch["label"]
                 n_pairs = 3 if args.snp_contrastive else 1
+                use_inter_modal = (args.inter_modal_cl_weight > 0)
 
                 for layer_idx, L in enumerate(args.hook_layers):
                     w = args.contrastive_weights[layer_idx]
@@ -1129,6 +1163,18 @@ def main():
                                 temperature=args.temperature,
                             )
                         c_loss = c_loss + w * (layer_c / n_pairs)
+
+                    # ── Inter-modal consistency CL (same modality → positive) ──
+                    if use_inter_modal:
+                        mod_feats = {"t1": (z_t1, valid_t1), "pet": (z_pet, valid_pet)}
+                        if args.snp_contrastive:
+                            mod_feats["snp"] = (feats[f"snp_L{L}"], _valid_snp_batch)
+                        layer_inter = modality_identity_supcon_loss(
+                            mod_feats,
+                            temperature=args.inter_modal_cl_temperature,
+                        )
+                        inter_modal_loss_val = inter_modal_loss_val + args.inter_modal_cl_weight * layer_inter
+                        c_loss = c_loss + args.inter_modal_cl_weight * layer_inter
 
                     # ── SupCon: 마지막 hook layer (label-level clustering) ──
                     if L == last_hook:

@@ -19,9 +19,24 @@ Post-warmup (cross_modal=True):
   - SNP는 복원 대상 아님 (pred에서 제외, loss 미포함)
 """
 
+import math
 from typing import Optional
 import torch
 import torch.nn as nn
+
+
+def _sincos_pos_embed_1d(length: int, dim: int) -> torch.Tensor:
+    """Standard 1D sinusoidal positional embedding, shape (length, dim)."""
+    if dim % 2 != 0:
+        raise ValueError(f"dim must be even for sin/cos pos_embed, got {dim}")
+    position = torch.arange(length, dtype=torch.float32).unsqueeze(1)
+    div_term = torch.exp(
+        torch.arange(0, dim, 2, dtype=torch.float32) * (-math.log(10000.0) / dim)
+    )
+    pe = torch.zeros(length, dim)
+    pe[:, 0::2] = torch.sin(position * div_term)
+    pe[:, 1::2] = torch.cos(position * div_term)
+    return pe
 
 
 class CrossModalPatchMAE(nn.Module):
@@ -46,6 +61,11 @@ class CrossModalPatchMAE(nn.Module):
         dec_heads: Optional[int] = None,
         dec_mlp_ratio: Optional[float] = None,
         shared_decoder: bool = False,
+        use_dec_pos_embed: bool = False,
+        dec_pos_embed_max_len: int = 2048,
+        decoder_context: str = "own",
+        decoder_arch: str = "split",
+        dec_mod_embed: bool = False,
     ):
         super().__init__()
 
@@ -53,6 +73,18 @@ class CrossModalPatchMAE(nn.Module):
         dec_depth = dec_depth if dec_depth is not None else depth
         dec_heads = dec_heads or heads
         dec_mlp_ratio = dec_mlp_ratio or mlp_ratio
+
+        # ── Decoder design flags (ablation A/B/C) ──
+        #   decoder_context: "own"  = 각 decoder가 자기 modality subsequence만 (A)
+        #                    "full" = decoder가 전체 encoded 시퀀스를 봄 (B/C)
+        #   decoder_arch:    "split" = T1/PET 별도 decoder (A/B)
+        #                    "joint" = 단일 decoder + per-modality head (C)
+        #   dec_mod_embed:   decoder 입력에 modality embedding 재주입 (B/C 권장)
+        assert decoder_context in ("own", "full")
+        assert decoder_arch in ("split", "joint")
+        self.decoder_context = decoder_context
+        self.decoder_arch = decoder_arch
+        self.dec_mod_embed = dec_mod_embed
 
         # ── Shared encoder ──
         enc_layer = nn.TransformerEncoderLayer(
@@ -77,7 +109,12 @@ class CrossModalPatchMAE(nn.Module):
             )
             return nn.TransformerEncoder(layer, num_layers=dec_depth)
 
-        if shared_decoder:
+        if decoder_arch == "joint":
+            # C: 단일 joint decoder가 전체 시퀀스 처리 (M3AE/CAV-MAE style)
+            self.joint_decoder = _make_decoder()
+            self.t1_decoder = None
+            self.pet_decoder = None
+        elif shared_decoder:
             _shared = _make_decoder()
             self.t1_decoder = _shared
             self.pet_decoder = _shared
@@ -85,8 +122,17 @@ class CrossModalPatchMAE(nn.Module):
             self.t1_decoder = _make_decoder()
             self.pet_decoder = _make_decoder()
 
+        # per-modality prediction heads (joint/split 공통)
         self.t1_pred = nn.Linear(dim, dim)
         self.pet_pred = nn.Linear(dim, dim)
+
+        # ── Decoder positional embedding (sin/cos, per-modality) ──
+        # 원래 MAE (He et al. 2022) 처럼 decoder input에 위치 신호 재주입.
+        # buffer로 등록해 학습 파라미터가 아니며, 기존 checkpoint 로드에도 지장 없음.
+        self.use_dec_pos_embed = use_dec_pos_embed
+        if use_dec_pos_embed:
+            pe = _sincos_pos_embed_1d(dec_pos_embed_max_len, dim)
+            self.register_buffer("dec_pos_embed", pe, persistent=False)
 
     def forward(
         self,
@@ -129,14 +175,13 @@ class CrossModalPatchMAE(nn.Module):
         pet_x = pet_tokens + self.mod_embed(pet_mod_ids)
         pet_x = torch.where(pet_mask, self.mask_embed.expand_as(pet_x), pet_x)
 
-        if cross_modal and snp_tokens is not None:
+        use_snp = cross_modal and (snp_tokens is not None)
+        if use_snp:
             # Post-warmup: T1 + PET + SNP (SNP는 prior, masking 없음)
             snp_x = snp_tokens + self.mod_embed(snp_mod_ids)
             enc_input = torch.cat([t1_x, pet_x, snp_x], dim=1)
             h = self.encoder(enc_input)
-            # T1/PET portion만 추출 (SNP는 버림)
-            h_t1 = h[:, :n_t1, :]
-            h_pet = h[:, n_t1:n_t1 + n_pet, :]
+            n_snp = snp_tokens.size(1)
         else:
             # Warmup: T1 + PET only (SNP 미참여)
             enc_input = torch.cat([t1_x, pet_x], dim=1)
@@ -144,12 +189,50 @@ class CrossModalPatchMAE(nn.Module):
             all_ids = torch.cat([t1_mod_ids, pet_mod_ids], dim=1)
             attn_mask = self._build_intra_modal_mask(all_ids)
             h = self.encoder(enc_input, mask=attn_mask)
-            h_t1 = h[:, :n_t1, :]
-            h_pet = h[:, n_t1:, :]
+            n_snp = 0
 
-        # ── Split decoder (T1/PET만 복원) ──
-        t1_pred = self.t1_pred(self.t1_decoder(h_t1))
-        pet_pred = self.pet_pred(self.pet_decoder(h_pet))
+        # ── decoder_context == "own" (Variant A): per-modality subsequence ──
+        if self.decoder_context == "own":
+            h_t1 = h[:, :n_t1, :]
+            h_pet = h[:, n_t1:n_t1 + n_pet, :]
+            # decoder 입력 전 sin/cos positional embedding 재주입 (옵션)
+            if self.use_dec_pos_embed:
+                h_t1 = h_t1 + self.dec_pos_embed[:n_t1].unsqueeze(0)
+                h_pet = h_pet + self.dec_pos_embed[:n_pet].unsqueeze(0)
+            t1_pred = self.t1_pred(self.t1_decoder(h_t1))
+            pet_pred = self.pet_pred(self.pet_decoder(h_pet))
+            return t1_pred, pet_pred
+
+        # ── decoder_context == "full" (Variant B/C): decoder가 전체 시퀀스 처리 ──
+        # h = [t1, pet, (snp)] 전체를 decoder 입력으로 사용.
+        dec_in = h
+        # modality embedding 재주입 (encoder에서 add된 것과 별개; MultiMAE/CAV-MAE 관행)
+        if self.dec_mod_embed:
+            if use_snp:
+                all_mod_ids = torch.cat([t1_mod_ids, pet_mod_ids, snp_mod_ids], dim=1)
+            else:
+                all_mod_ids = torch.cat([t1_mod_ids, pet_mod_ids], dim=1)
+            dec_in = dec_in + self.mod_embed(all_mod_ids)
+        # positional embedding 재주입 (per-modality segment 별로)
+        if self.use_dec_pos_embed:
+            pos = torch.zeros_like(dec_in)
+            pos[:, :n_t1, :] = self.dec_pos_embed[:n_t1].unsqueeze(0)
+            pos[:, n_t1:n_t1 + n_pet, :] = self.dec_pos_embed[:n_pet].unsqueeze(0)
+            if use_snp:
+                pos[:, n_t1 + n_pet:, :] = self.dec_pos_embed[:n_snp].unsqueeze(0)
+            dec_in = dec_in + pos
+
+        if self.decoder_arch == "joint":
+            # C: 단일 decoder → per-modality head로 슬라이스
+            dec_out = self.joint_decoder(dec_in)
+            t1_pred = self.t1_pred(dec_out[:, :n_t1, :])
+            pet_pred = self.pet_pred(dec_out[:, n_t1:n_t1 + n_pet, :])
+        else:
+            # B: split decoder, 각자 full context self-attend 후 own-modality 슬라이스
+            t1_out = self.t1_decoder(dec_in)
+            pet_out = self.pet_decoder(dec_in)
+            t1_pred = self.t1_pred(t1_out[:, :n_t1, :])
+            pet_pred = self.pet_pred(pet_out[:, n_t1:n_t1 + n_pet, :])
 
         return t1_pred, pet_pred
 

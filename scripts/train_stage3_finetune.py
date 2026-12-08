@@ -409,6 +409,56 @@ def evaluate(model, loader, criterion, device, amp):
     return avg_loss, acc, auc, f1, bacc, sen, spe
 
 
+@torch.no_grad()
+def evaluate_ensemble(models, loader, criterion, device, amp):
+    """여러 모델의 sigmoid 확률을 평균해서 평가."""
+    for m in models:
+        m.eval()
+    total_loss = 0.0
+    all_probs, all_labels = [], []
+
+    for batch in loader:
+        for k, v in batch.items():
+            if torch.is_tensor(v):
+                batch[k] = v.to(device)
+
+        with torch.cuda.amp.autocast(enabled=amp):
+            probs_list = [torch.sigmoid(m(batch)) for m in models]
+            probs_avg = torch.stack(probs_list, dim=0).mean(dim=0)
+            eps = 1e-7
+            p_clip = probs_avg.clamp(eps, 1 - eps)
+            avg_logit = torch.log(p_clip / (1 - p_clip))
+            y = batch["label"].float().unsqueeze(1)
+            loss = criterion(avg_logit, y)
+
+        total_loss += loss.item()
+        all_probs.append(probs_avg.cpu().numpy().ravel())
+        all_labels.append(batch["label"].cpu().numpy().ravel())
+
+    all_probs = np.concatenate(all_probs)
+    all_labels = np.concatenate(all_labels)
+    preds = (all_probs >= 0.5).astype(int)
+    avg_loss = total_loss / max(1, len(loader))
+    acc = accuracy_score(all_labels, preds)
+
+    try:
+        auc = roc_auc_score(all_labels, all_probs)
+    except ValueError:
+        auc = 0.0
+
+    f1 = f1_score(all_labels, preds, zero_division=0)
+
+    try:
+        tn, fp, fn, tp = confusion_matrix(all_labels, preds, labels=[0, 1]).ravel()
+        sen = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        spe = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    except ValueError:
+        sen, spe = 0.0, 0.0
+    bacc = (sen + spe) / 2
+
+    return avg_loss, acc, auc, f1, bacc, sen, spe
+
+
 # ---------------------------------------------------------------------------
 # Args
 # ---------------------------------------------------------------------------
@@ -441,6 +491,9 @@ def parse_args():
     g = p.add_argument_group("Stage2 (checkpoint & architecture)")
     g.add_argument("--stage2-ckpt", type=str, default=None,
                    help="Stage2 체크포인트. 미지정 시 개별 encoder pretrained weight 사용 (baseline)")
+    g.add_argument("--init-ckpt", type=str, default=None,
+                   help="기존 Stage3 ckpt 로 전체 모델(backbone+classifier) warm-start. "
+                        "stage2-ckpt 로드 후 적용 (예: MCI 를 AD/NC Stage3 ckpt 로 초기화). strict=False.")
     g.add_argument("--t1-ckpt", type=str, default=None,
                    help="T1 encoder pretrained ckpt (stage2-ckpt 미지정 시 사용)")
     g.add_argument("--pet-ckpt", type=str, default=None,
@@ -467,6 +520,16 @@ def parse_args():
                    help="CrossModalPatchMAE decoder FFN ratio")
     g.add_argument("--shared-decoder", action="store_true",
                    help="CrossModalPatchMAE: T1/PET 동일 decoder (Stage2와 동일하게)")
+    g.add_argument("--mae-dec-pos-embed", action="store_true",
+                   help="CrossModalPatchMAE: decoder 입력 전 sin/cos positional embedding 재주입. "
+                        "Stage2와 동일한 값으로 설정 필수 (checkpoint 로딩 호환).")
+    # ── Decoder design ablation (A/B/C) — Stage2와 동일하게 설정 필수 ──
+    g.add_argument("--decoder-context", type=str, default="own", choices=["own", "full"],
+                   help="own(A) / full(B/C). Stage2와 동일 값 필수.")
+    g.add_argument("--decoder-arch", type=str, default="split", choices=["split", "joint"],
+                   help="split(A/B) / joint(C). Stage2와 동일 값 필수.")
+    g.add_argument("--dec-mod-embed", action="store_true",
+                   help="decoder 입력에 modality embedding 재주입 (B/C). Stage2와 동일 값 필수.")
     g.add_argument("--no-snp", action="store_true",
                    help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 finetune. SNP 관련 인자 불필요.")
 
@@ -563,6 +626,9 @@ def parse_args():
     g.add_argument("--weight-decay", type=float, default=0.01)
     g.add_argument("--grad-clip",    type=float, default=1.0,
                    help="gradient clipping norm (--unfreeze 사용 시 유효)")
+    g.add_argument("--grad-accum",   type=int,   default=1,
+                   help="gradient accumulation steps. effective batch = batch-size * grad-accum. "
+                        "BatchNorm 없는 모델이라 bs*accum 와 수학적으로 동일 (메모리 제약 대응).")
     g.add_argument("--amp",          action="store_true")
     g.add_argument("--pos-weight",   type=float, default=1.0,
                    help="BCE pos_weight (클래스 불균형 대응)")
@@ -570,9 +636,6 @@ def parse_args():
                    help="Early stopping patience (val-csv 미지정 시 비활성)")
     g.add_argument("--test-only",    action="store_true",
                    help="학습 없이 best_stage3.pt 로드 후 test-csv 평가만 수행")
-    g.add_argument("--init-ckpt", type=str, default=None,
-                   help="stage3 ckpt로 모델 전체(backbone+classifier) 초기화 (transfer용). "
-                        "stage2-ckpt 로드 후 덮어쓰므로 같은 아키텍처 필요. strict=False.")
 
     # ================================================================
     # [6] 런타임
@@ -582,6 +645,10 @@ def parse_args():
     g.add_argument("--gpu",     type=int, default=0)
     g.add_argument("--out-dir", type=str, default="./outputs_stage3")
     g.add_argument("--log-dir", type=str, default="./runs_stage3")
+    g.add_argument("--ckpt-dir", type=str, default=None,
+                   help="(test-only) ckpt 로드 디렉터리. None이면 out-dir에서 로드")
+    g.add_argument("--threshold-sweep", action="store_true",
+                   help="(test-only) threshold sweep 후 best_youden/f1/sen_0.8 출력")
 
     args = p.parse_args()
 
@@ -691,47 +758,45 @@ def build_stage2_model(args, num_genes, device):
     Stage2 모델 구조를 생성하고 checkpoint를 로드한다.
 
     --stage2-ckpt 지정 시:
-      LoRA 삽입 → stage2 state_dict 로드 (기존 동작)
+      LoRA 삽입 → stage2 state_dict 로드 (Stage2 LoRA 가중치까지 복원)
     --stage2-ckpt 미지정 시 (baseline):
-      개별 encoder pretrained weight 사용 (LoRA 미삽입)
+      개별 encoder pretrained weight 사용 + LoRA 삽입 (A,B random init)
     """
     t1_enc, pet_enc, snp_enc = _build_encoders(args, num_genes)
 
-    if args.stage2_ckpt:
-        # --- Stage2 ckpt 모드: LoRA 삽입 후 state_dict 로드 ---
-        frozen_encs = set(args.freeze_encoder)
+    # --- LoRA 삽입 (stage2-ckpt 유무와 무관하게 항상 적용) ---
+    frozen_encs = set(args.freeze_encoder)
 
-        freeze_all_params(t1_enc)
-        freeze_all_params(pet_enc)
+    freeze_all_params(t1_enc)
+    freeze_all_params(pet_enc)
 
-        # LoRA 삽입 대상 결정 (Stage2와 동일하게)
-        if args.lora_target == "all":
-            n_blocks = len(t1_enc.vit.blocks)
-            lora_layers_1based = list(range(1, n_blocks + 1))
-        else:
-            lora_layers_1based = list(args.hook_layers)
-        lora_indices = [L - 1 for L in lora_layers_1based]  # 0-based
+    if args.lora_target == "all":
+        n_blocks = len(t1_enc.vit.blocks)
+        lora_layers_1based = list(range(1, n_blocks + 1))
+    else:
+        lora_layers_1based = list(args.hook_layers)
+    lora_indices = [L - 1 for L in lora_layers_1based]
 
-        for idx in lora_indices:
-            if "t1" not in frozen_encs:
-                replace_linear_with_lora(
-                    t1_enc.vit.blocks[idx],
-                    r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
-                )
-            if "pet" not in frozen_encs:
-                replace_linear_with_lora(
-                    pet_enc.vit.blocks[idx],
-                    r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
-                )
+    for idx in lora_indices:
+        if "t1" not in frozen_encs:
+            replace_linear_with_lora(
+                t1_enc.vit.blocks[idx],
+                r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            )
+        if "pet" not in frozen_encs:
+            replace_linear_with_lora(
+                pet_enc.vit.blocks[idx],
+                r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            )
 
-        if snp_enc is not None:
-            freeze_all_params(snp_enc)
-            if "snp" not in frozen_encs:
-                apply_lora_to_bert_layers(
-                    snp_enc.model,
-                    layers_1based=lora_layers_1based,
-                    r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
-                )
+    if snp_enc is not None:
+        freeze_all_params(snp_enc)
+        if "snp" not in frozen_encs:
+            apply_lora_to_bert_layers(
+                snp_enc.model,
+                layers_1based=lora_layers_1based,
+                r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            )
 
     # --- MAE 생성 (mae_type에 따라 분기) ---
     latent_mae = None
@@ -748,6 +813,10 @@ def build_stage2_model(args, num_genes, device):
             dec_heads=args.mae_dec_heads,
             dec_mlp_ratio=args.mae_dec_mlp_ratio,
             shared_decoder=args.shared_decoder,
+            use_dec_pos_embed=args.mae_dec_pos_embed,
+            decoder_context=args.decoder_context,
+            decoder_arch=args.decoder_arch,
+            dec_mod_embed=args.dec_mod_embed,
         )
     else:
         latent_mae = LatentMAE(
@@ -774,14 +843,21 @@ def build_stage2_model(args, num_genes, device):
     # --- Checkpoint 로드 ---
     if args.stage2_ckpt:
         ckpt = torch.load(args.stage2_ckpt, map_location="cpu")
-        missing, unexpected = stage2.load_state_dict(ckpt["model"], strict=False)
+        state = ckpt["model"]
+        # Stage3 ckpt 호환: state_dict이 "stage2." prefix를 가지면 제거 후 로드
+        if any(k.startswith("stage2.") for k in state):
+            state = {k[len("stage2."):]: v for k, v in state.items()
+                     if k.startswith("stage2.")}
+            print("[Stage3 ckpt 감지] 'stage2.' prefix 제거 후 Stage2 부분만 로드 "
+                  "(classifier는 새로 초기화)")
+        missing, unexpected = stage2.load_state_dict(state, strict=False)
         print(f"[Stage2 ckpt] loaded. missing={len(missing)}, unexpected={len(unexpected)}")
         if missing:
             print(f"  missing keys (처음 10개): {missing[:10]}")
         if unexpected:
             print(f"  unexpected keys (처음 10개): {unexpected[:10]}")
     else:
-        print("[Baseline] 개별 encoder pretrained weight 사용 (stage2 ckpt 없음, LoRA 미삽입)")
+        print("[Baseline] 개별 encoder pretrained weight 사용 + LoRA 삽입 (A,B random init)")
 
     return stage2
 
@@ -918,13 +994,17 @@ def main():
         num_modalities=num_mod,
     ).to(device)
 
-    if args.init_ckpt:
-        init_state = torch.load(args.init_ckpt, map_location="cpu")
-        missing, unexpected = model.load_state_dict(init_state["model"], strict=False)
+    # --- init-ckpt: 기존 Stage3 ckpt 로 전체 모델 warm-start (예: MCI 를 AD/NC ckpt 로 초기화) ---
+    if getattr(args, "init_ckpt", None):
+        ick = torch.load(args.init_ckpt, map_location=device)
+        istate = ick["model"] if isinstance(ick, dict) and "model" in ick else ick
+        imissing, iunexpected = model.load_state_dict(istate, strict=False)
         logger.info(f"[init-ckpt] loaded from {args.init_ckpt}  "
-                    f"missing={len(missing)}, unexpected={len(unexpected)}")
-        if missing:
-            logger.info(f"  missing keys: {missing[:10]}{'...' if len(missing)>10 else ''}")
+                    f"missing={len(imissing)}, unexpected={len(iunexpected)}")
+        if imissing:
+            logger.info(f"  missing(처음 5): {list(imissing)[:5]}")
+        if iunexpected:
+            logger.info(f"  unexpected(처음 5): {list(iunexpected)[:5]}")
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
@@ -964,6 +1044,10 @@ def main():
     patience_counter = 0
     best_auc_ckpt_path = os.path.join(args.out_dir, "best_auc_stage3.pt")
     best_acc_ckpt_path = os.path.join(args.out_dir, "best_acc_stage3.pt")
+    # test-only 시 별도 ckpt 디렉터리에서 로드
+    _ckpt_load_dir = args.ckpt_dir if args.ckpt_dir else args.out_dir
+    load_auc_path = os.path.join(_ckpt_load_dir, "best_auc_stage3.pt")
+    load_acc_path = os.path.join(_ckpt_load_dir, "best_acc_stage3.pt")
 
     # --test-only: 학습 건너뛰고 best ckpt 로드 후 test 평가만 수행
     if args.test_only:
@@ -972,7 +1056,48 @@ def main():
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
         test_result = {}
 
-        for ckpt_name, ckpt_path in [("best_auc", best_auc_ckpt_path), ("best_acc", best_acc_ckpt_path)]:
+        # 확률 캐시 (threshold sweep용)
+        probs_cache = {}
+        labels_cache = None
+
+        @torch.no_grad()
+        def _get_probs(m):
+            m.eval()
+            ps, ls = [], []
+            for batch in test_loader:
+                for k, v in batch.items():
+                    if torch.is_tensor(v):
+                        batch[k] = v.to(device)
+                with torch.cuda.amp.autocast(enabled=args.amp):
+                    logits = m(batch)
+                ps.append(torch.sigmoid(logits).cpu().numpy().ravel())
+                ls.append(batch["label"].cpu().numpy().ravel())
+            return np.concatenate(ps), np.concatenate(ls)
+
+        def _metrics_at(probs, labels, thr):
+            preds = (probs >= thr).astype(int)
+            acc = accuracy_score(labels, preds)
+            f1 = f1_score(labels, preds, zero_division=0)
+            try:
+                tn, fp, fn, tp = confusion_matrix(labels, preds, labels=[0, 1]).ravel()
+                sen = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+                spe = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+            except ValueError:
+                sen, spe = 0.0, 0.0
+            return dict(threshold=round(thr, 4),
+                        acc=acc, bacc=(sen + spe) / 2,
+                        sen=sen, spe=spe, f1=f1)
+
+        def _find_best(sweep, mode):
+            if mode == "youden":
+                return max(sweep, key=lambda m: m["sen"] + m["spe"] - 1)
+            if mode == "f1":
+                return max(sweep, key=lambda m: m["f1"])
+            if mode == "sen_ge_0.8":
+                ok = [m for m in sweep if m["sen"] >= 0.8]
+                return max(ok, key=lambda m: m["spe"]) if ok else max(sweep, key=lambda m: m["sen"])
+
+        for ckpt_name, ckpt_path in [("best_auc", load_auc_path), ("best_acc", load_acc_path)]:
             if not os.path.isfile(ckpt_path):
                 logger.info(f"[test-only] {ckpt_name} checkpoint 없음: {ckpt_path}, skip")
                 continue
@@ -994,9 +1119,72 @@ def main():
                 "test_f1": t_f1, "best_epoch": ep,
             }
 
-        result_path = os.path.join(args.out_dir, "test_result.json")
+            if args.threshold_sweep:
+                probs, labels = _get_probs(model)
+                probs_cache[ckpt_name] = probs
+                labels_cache = labels
+                thrs = np.arange(0.05, 0.96, 0.05)
+                sweep = [_metrics_at(probs, labels, t) for t in thrs]
+                test_result[ckpt_name].update({
+                    "auc": float(t_auc), "best_epoch": ep,
+                    "sweep": sweep,
+                    "best_youden": _find_best(sweep, "youden"),
+                    "best_f1": _find_best(sweep, "f1"),
+                    "best_sen_0.8": _find_best(sweep, "sen_ge_0.8"),
+                })
+                by = test_result[ckpt_name]["best_youden"]
+                logger.info(
+                    f"[SWEEP-{ckpt_name}] Youden thr={by['threshold']} "
+                    f"ACC={by['acc']:.4f} SEN={by['sen']:.4f} SPE={by['spe']:.4f} "
+                    f"BACC={by['bacc']:.4f} F1={by['f1']:.4f}")
+
+        # ---- Ensemble: best_auc + best_acc 두 모델 확률 평균 ----
+        if all(os.path.isfile(p) for p in [load_auc_path, load_acc_path]):
+            from copy import deepcopy
+            model_auc = deepcopy(model)
+            model_acc = deepcopy(model)
+            model_auc.load_state_dict(
+                torch.load(load_auc_path, map_location=device)["model"])
+            model_acc.load_state_dict(
+                torch.load(load_acc_path, map_location=device)["model"])
+
+            t_loss, t_acc, t_auc, t_f1, t_bacc, t_sen, t_spe = evaluate_ensemble(
+                [model_auc, model_acc], test_loader, criterion, device, args.amp
+            )
+            logger.info(
+                f"[TEST-ensemble] loss={t_loss:.4f}  acc={t_acc:.4f}  auc={t_auc:.4f}  "
+                f"bacc={t_bacc:.4f}  sen={t_sen:.4f}  spe={t_spe:.4f}  f1={t_f1:.4f}"
+            )
+            test_result["ensemble"] = {
+                "test_loss": t_loss, "test_acc": t_acc, "test_auc": t_auc,
+                "test_bacc": t_bacc, "test_sen": t_sen, "test_spe": t_spe,
+                "test_f1": t_f1,
+            }
+            if args.threshold_sweep and "best_auc" in probs_cache and "best_acc" in probs_cache:
+                ens_probs = 0.5 * (probs_cache["best_auc"] + probs_cache["best_acc"])
+                try:
+                    ens_auc = float(roc_auc_score(labels_cache, ens_probs))
+                except ValueError:
+                    ens_auc = 0.0
+                thrs = np.arange(0.05, 0.96, 0.05)
+                sweep = [_metrics_at(ens_probs, labels_cache, t) for t in thrs]
+                test_result["ensemble"].update({
+                    "auc": ens_auc, "sweep": sweep,
+                    "best_youden": _find_best(sweep, "youden"),
+                    "best_f1": _find_best(sweep, "f1"),
+                    "best_sen_0.8": _find_best(sweep, "sen_ge_0.8"),
+                })
+                by = test_result["ensemble"]["best_youden"]
+                logger.info(
+                    f"[SWEEP-ensemble] Youden thr={by['threshold']} "
+                    f"ACC={by['acc']:.4f} SEN={by['sen']:.4f} SPE={by['spe']:.4f} "
+                    f"BACC={by['bacc']:.4f} F1={by['f1']:.4f}")
+            del model_auc, model_acc
+
+        result_name = "threshold_sweep.json" if args.threshold_sweep else "test_result.json"
+        result_path = os.path.join(args.out_dir, result_name)
         with open(result_path, "w") as f:
-            json.dump(test_result, f, indent=2)
+            json.dump(test_result, f, indent=2, ensure_ascii=False)
         logger.info(f"Test 결과 저장 → {result_path}")
         writer.close()
         return
@@ -1006,6 +1194,9 @@ def main():
         model.train()
         train_loss_sum = 0.0
 
+        accum = max(1, args.grad_accum)
+        optimizer.zero_grad(set_to_none=True)
+        n_batches = len(train_loader)
         for step, batch in enumerate(train_loader):
             for k, v in batch.items():
                 if torch.is_tensor(v):
@@ -1020,13 +1211,14 @@ def main():
                 y = batch["label"].float().unsqueeze(1)
                 loss = criterion(logits, y)
 
-            optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            if args.grad_clip > 0 and unfreeze_set:
-                scaler.unscale_(optimizer)
-                nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
+            scaler.scale(loss / accum).backward()
+            if (step + 1) % accum == 0 or (step + 1) == n_batches:
+                if args.grad_clip > 0 and unfreeze_set:
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
 
             train_loss_sum += loss.item()
             if step % 20 == 0:

@@ -185,6 +185,7 @@ class MultiModalCSVDataset(Dataset):
         label_map = {
             "AD": 1,
             "pMCI": 1,
+            "MCI": 1,
             "CN": 0,
             "NC": 0,
             "sMCI": 0,

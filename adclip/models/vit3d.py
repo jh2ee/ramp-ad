@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as _ckpt
 
 class MLP(nn.Module):
     def __init__(self, dim: int, hidden_dim: int, drop: float = 0.0):
@@ -108,6 +109,7 @@ class ViT3D(nn.Module):
             for _ in range(depth)
         ])
         self.norm = nn.LayerNorm(embed_dim)
+        self.use_grad_ckpt = False   # grad checkpointing (기본 off, 하위호환)
 
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.cls_token, std=0.02)
@@ -126,7 +128,10 @@ class ViT3D(nn.Module):
 
         hiddens: List[torch.Tensor] = []
         for blk in self.blocks:
-            x = blk(x)
+            if self.use_grad_ckpt and self.training:
+                x = _ckpt.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = blk(x)
             if return_hidden_states:
                 hiddens.append(x)
 

@@ -71,3 +71,28 @@ def apply_lora_to_bert_layers(bert_model: nn.Module, layers_1based, r: int, alph
         replace_linear_with_lora(layer.attention, r=r, alpha=alpha, dropout=dropout)
         replace_linear_with_lora(layer.intermediate, r=r, alpha=alpha, dropout=dropout)
         replace_linear_with_lora(layer.output, r=r, alpha=alpha, dropout=dropout)
+
+
+def apply_lora_to_all_bert_layers(bert_model: nn.Module, r: int, alpha: int, dropout: float):
+    """
+    BERT encoder 전 layer에 LoRA 적용.
+    Disentanglement 구성에서 hook layer 폐기 후, 전체 layer에 LoRA 삽입할 때 사용.
+    """
+    freeze_all_params(bert_model)
+    n = len(bert_model.encoder.layer)
+    apply_lora_to_bert_layers(
+        bert_model, layers_1based=list(range(1, n + 1)),
+        r=r, alpha=alpha, dropout=dropout,
+    )
+
+
+def apply_lora_to_all_vit_blocks(vit_module: nn.Module, r: int, alpha: int, dropout: float):
+    """
+    ViT (image encoder) 의 모든 block(`.blocks[i]`)에 LoRA 적용.
+      - vit_module: ImageEncoder*의 .vit 속성 (blocks 리스트를 가진 객체)
+    caller가 이미 encoder를 freeze 시켰다고 가정.
+    """
+    if not hasattr(vit_module, "blocks"):
+        raise AttributeError("vit_module has no .blocks attribute; not a ViT-like backbone")
+    for i in range(len(vit_module.blocks)):
+        replace_linear_with_lora(vit_module.blocks[i], r=r, alpha=alpha, dropout=dropout)

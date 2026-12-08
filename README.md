@@ -305,7 +305,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
 Stage2 checkpoint의 representation quality를 확인. 색상=disease class, 마커=modality.
 
 ```bash
-python scripts/visualize.py \
+python scripts/analysis/visualize.py \
   --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
   --csv data_split/adnc_5fold/fold0_val.csv \
   --snp-pt-path /path/to/10gene.pt \
@@ -317,7 +317,7 @@ python scripts/visualize.py \
 ### Representation Quality / Local Consistency 평가
 
 ```bash
-python scripts/evaluate_representation.py \
+python scripts/analysis/evaluate_representation.py \
   --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
   --csv data_split/adnc_5fold/fold0_test.csv \
   --snp-pt-path /path/to/10gene.pt \

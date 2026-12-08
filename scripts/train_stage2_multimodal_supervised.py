@@ -408,6 +408,10 @@ def parse_args():
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
                    help="LatentMAE를 생성하지 않고 contrastive + classification만 사용")
+    g.add_argument("--detach-recon-target", action="store_true",
+                   help="LatentMAE / CrossModalPatchMAE에서 reconstruction target에 stop-gradient 적용. "
+                        "encoder gradient는 decoder input 경로로 유지되며, representation collapse 방지. "
+                        "RawPixelMAE / PatchFeatureMAE는 이미 detach되어 있어 영향 없음. 기본 False(기존 동작).")
     g.add_argument("--no-snp", action="store_true",
                    help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
 
@@ -800,6 +804,7 @@ def main():
         temperature=args.temperature, latent_mae=latent_mae,
         raw_pixel_mae=raw_pixel_mae,
         snp_contrastive=args.snp_contrastive,
+        detach_recon_target=args.detach_recon_target,
     ).to(device)
 
     # ─────────────────────────────────────────

@@ -1,8 +1,71 @@
 # adclip/utils/losses.py
 # -*- coding: utf-8 -*-
 
+from typing import Dict, Tuple
+
 import torch
 import torch.nn.functional as F
+
+
+def modality_identity_supcon_loss(
+    feats_by_mod: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+    temperature: float = 0.07,
+) -> torch.Tensor:
+    """
+    Inter-modal consistency loss (same modality → positive).
+
+    SupCon where the "class label" is **modality identity**: within a batch, all
+    features from the same modality are positives, features from different
+    modalities are negatives.  Complements the existing cross-modal InfoNCE
+    which uses subject identity instead.
+
+    Args:
+        feats_by_mod: ordered dict {modality_name: (z, valid)} where
+            z     : (B, D) — projection features (L2-normalized recommended)
+            valid : (B,) bool — True if sample is non-missing in that modality
+        temperature: softmax temperature
+
+    Returns:
+        scalar loss. 0 (grad-safe) if < 2 modalities or no valid positives.
+    """
+    all_feats, all_mod_ids = [], []
+    for mod_id, (_, (z, valid)) in enumerate(feats_by_mod.items()):
+        idx = torch.where(valid)[0]
+        if idx.numel() == 0:
+            continue
+        all_feats.append(z[idx])
+        all_mod_ids.append(torch.full((idx.numel(),), mod_id,
+                                       dtype=torch.long, device=z.device))
+    if len(all_feats) < 2:
+        return sum(z.sum() for _, (z, _) in feats_by_mod.items()) * 0.0
+    feats = torch.cat(all_feats, dim=0)                        # (N, D)
+    mod_ids = torch.cat(all_mod_ids, dim=0)                     # (N,)
+    N = feats.size(0)
+    if N < 2:
+        return feats.sum() * 0.0
+
+    # similarity (T^-1 scaled); subtract row-max for numerical stability
+    sim = (feats @ feats.T) / temperature                       # (N, N)
+    sim = sim - sim.max(dim=1, keepdim=True).values.detach()
+
+    self_mask = torch.eye(N, device=feats.device, dtype=torch.bool)
+    # positives: same modality, excluding self
+    pos_mask = (mod_ids.unsqueeze(0) == mod_ids.unsqueeze(1)) & ~self_mask
+
+    # denominator: all non-self pairs
+    exp_sim = torch.exp(sim).masked_fill(self_mask, 0.0)
+    log_denom = torch.log(exp_sim.sum(dim=1) + 1e-12)           # (N,)
+    log_prob = sim - log_denom.unsqueeze(1)                    # (N, N)
+
+    pos_count = pos_mask.sum(dim=1)                             # (N,)
+    has_pos = pos_count > 0
+    if not has_pos.any():
+        return feats.sum() * 0.0
+
+    per_anchor = -(log_prob * pos_mask.float()).sum(dim=1) \
+                 / pos_count.clamp(min=1).float()
+    return per_anchor[has_pos].mean()
+
 
 def info_nce_loss(z_a: torch.Tensor, z_b: torch.Tensor, temperature: float = 0.07):
     logits = (z_a @ z_b.t()) / temperature
@@ -69,6 +132,41 @@ def asymmetric_info_nce_loss(
     loss_b2a = F.cross_entropy(logits_b2a, labels_b2a)
 
     return 0.5 * (loss_a2b + loss_b2a)
+
+
+def orthogonality_loss(common: torch.Tensor, specific: torch.Tensor,
+                       valid: torch.Tensor = None, eps: float = 1e-6) -> torch.Tensor:
+    """
+    Cosine^2 orthogonality regularizer between common and specific representations
+    within a single modality.
+
+      L = mean_batch [ ( <c, s> / (||c|| * ||s||) )^2 ]
+
+    Args:
+        common:   (B, Dc)
+        specific: (B, Ds)
+                  Dc == Ds 가 아니어도 됨 — 내부에서 max(Dc, Ds)로 zero-pad 후 내적.
+                  (이렇게 하면 두 subspace가 다른 차원이어도 각 성분별 상관을 억제.)
+        valid:    (B,) bool — True인 sample만 loss에 포함
+    """
+    if valid is not None:
+        idx = torch.where(valid)[0]
+        if idx.numel() == 0:
+            return (common.sum() + specific.sum()) * 0.0
+        common = common[idx]
+        specific = specific[idx]
+
+    if common.size(-1) != specific.size(-1):
+        m = max(common.size(-1), specific.size(-1))
+        if common.size(-1) < m:
+            common = F.pad(common, (0, m - common.size(-1)))
+        if specific.size(-1) < m:
+            specific = F.pad(specific, (0, m - specific.size(-1)))
+
+    c = F.normalize(common, dim=-1, eps=eps)
+    s = F.normalize(specific, dim=-1, eps=eps)
+    cos = (c * s).sum(dim=-1)  # (B,)
+    return (cos ** 2).mean()
 
 
 def mse_recon_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor):

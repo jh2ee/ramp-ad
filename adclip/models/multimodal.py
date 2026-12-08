@@ -37,6 +37,7 @@ class MultiModalStage2Model(nn.Module):
         target_layer: int = 6,
         embed_dim: int = 768,
         snp_contrastive: bool = False,
+        detach_recon_target: bool = False,
     ):
         super().__init__()
         self.t1_encoder = t1_encoder
@@ -62,6 +63,7 @@ class MultiModalStage2Model(nn.Module):
         self.raw_pixel_mae = raw_pixel_mae
         self.cross_modal_mae = cross_modal_mae
         self.target_layer = target_layer
+        self.detach_recon_target = detach_recon_target
 
     def forward(
         self,
@@ -310,6 +312,9 @@ class MultiModalStage2Model(nn.Module):
 
                 # T1+PET concat으로 반환 (dimwise_recon_loss 호환)
                 recon_tokens = torch.cat([t1_patch, pet_patch], dim=1)
+                # decoder forward는 위에서 non-detached로 이미 끝남 → encoder gradient는 decoder input 경로로 유지
+                if self.detach_recon_target:
+                    recon_tokens = recon_tokens.detach()
                 mae_pred = torch.cat([t1_pred, pet_pred], dim=1)
                 loss_mask = torch.cat([t1_mask, pet_mask], dim=1)
                 return feats, recon_tokens, mae_pred, loss_mask
@@ -336,6 +341,8 @@ class MultiModalStage2Model(nn.Module):
                 cross_modal=cross_modal,
             )
             recon_tokens = torch.cat([t1_cls, pet_cls], dim=1)
+            if self.detach_recon_target:
+                recon_tokens = recon_tokens.detach()
             mae_pred = torch.cat([t1_pred, pet_pred], dim=1)
             loss_mask = torch.cat([t1_mask_cls, pet_mask_cls], dim=1)
             return feats, recon_tokens, mae_pred, loss_mask
@@ -374,10 +381,14 @@ class MultiModalStage2Model(nn.Module):
             mod_ids = torch.cat(id_list, dim=1)
 
             mae_pred = self.latent_mae(tokens=tokens, mask=patch_mask, mod_ids=mod_ids)  # (B, T, D)
-            return feats, tokens, mae_pred
+            # decoder는 이미 non-detached tokens로 forward됨 → encoder gradient는 decoder input 경로로 유지
+            # detach_recon_target=True면 target 경로(MSE의 두 번째 인자)만 stop-gradient → collapse 방지
+            tokens_target = tokens.detach() if self.detach_recon_target else tokens
+            return feats, tokens_target, mae_pred
 
         mae_pred = self.latent_mae(tokens=cls_tokens, mask=input_mask)  # (B,3,D)
-        return feats, cls_tokens, mae_pred
+        cls_target = cls_tokens.detach() if self.detach_recon_target else cls_tokens
+        return feats, cls_target, mae_pred
 
 
 class MultiModalStage3Classifier(nn.Module):

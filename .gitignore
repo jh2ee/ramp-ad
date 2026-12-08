@@ -1,10 +1,47 @@
-# Checkpoints & experiment results
-result/
-outputs_stage2/
+# =====================================================================
+# ADCLIP .gitignore
+# Repo = core ADCLIP pipeline only. Experiment/baseline code and all
+# training artifacts stay on disk but are excluded from version control.
+# =====================================================================
+
+# --- Checkpoints & experiment outputs ---
+/result/
+/outputs_stage2/
+/results_fusion*/
+/reports/
+/analysis/
+runs_*/
+logs/
 *.pt
 *.pth
+*.png
 
-# Python
+# --- Data (large / external) ---
+/data_split/
+*.nii
+*.nii.gz
+
+# --- scripts/: track ONLY the core pipeline scripts ---
+scripts/*
+!scripts/train_stage2_multimodal.py
+!scripts/train_stage2_multimodal_supervised.py
+!scripts/train_stage2_multimodal_supcon.py
+!scripts/train_stage3_finetune.py
+!scripts/analysis
+scripts/analysis/*
+!scripts/analysis/visualize.py
+!scripts/analysis/evaluate_representation.py
+
+# --- adclip/: experimental / unused modules (kept on disk, out of repo) ---
+adclip/models/fusion_*.py
+adclip/models/disentangle_*.py
+adclip/models/multimodal_disentangle.py
+adclip/models/pretrain_stage1.py
+adclip/models/*.bak
+adclip/train/stage1_trainer.py
+adclip/train/stage2_patchmae_trainer.py
+
+# --- Python ---
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -12,26 +49,18 @@ __pycache__/
 dist/
 build/
 
-# Jupyter
+# --- Jupyter ---
 .ipynb_checkpoints/
 
-# IDE
+# --- IDE / OS ---
 .vscode/
 .idea/
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Logs
+# --- Logs & misc ---
 *.log
-runs_*/
-logs/
+.nfs*
 
-# Data (large files, external)
-data_split/
-*.nii
-*.nii.gz
-
-# Claude Code
+# --- Claude Code (local dev doc) ---
 CLAUDE.md
