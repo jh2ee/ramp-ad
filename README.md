@@ -1,8 +1,8 @@
 # ADCLIP: Multimodal Alzheimer's Disease Classification
 
-T1 MRI, PET, SNP(유전체) 3가지 모달리티를 결합하여 Alzheimer's Disease(AD) vs Cognitively Normal(CN) 이진분류를 수행하는 프레임워크.
+A framework for binary classification of Alzheimer's Disease (AD) vs. Cognitively Normal (CN) by combining three modalities: T1 MRI, PET, and SNP (genomics).
 
-**핵심 아이디어**: Multi-layer Contrastive Learning + Latent Masked Autoencoder(MAE)로 모달리티 간 표현을 정렬하고, missing modality에도 강건한 분류를 달성한다.
+**Core idea**: Align cross-modal representations with Multi-layer Contrastive Learning + a Latent Masked Autoencoder (MAE), and achieve classification that stays robust under missing modalities.
 
 ---
 
@@ -18,10 +18,10 @@ Stage 2 (Pretraining)                    Stage 3 (Finetuning)
 └─────────────────────────┘              └──────────────────────┘
 ```
 
-- **Stage 2 Unsupervised**: Contrastive + MAE reconstruction만
-- **Stage 2 Supervised**: 위 + Classification branch (joint training)
-- **Stage 2 SupCon**: 위 + 마지막 hook layer에 Supervised Contrastive Loss 추가
-- **Stage 3**: Stage2 backbone 위에 classifier finetuning
+- **Stage 2 Unsupervised**: Contrastive + MAE reconstruction only
+- **Stage 2 Supervised**: the above + a classification branch (joint training)
+- **Stage 2 SupCon**: the above + a Supervised Contrastive Loss on the last hook layer
+- **Stage 3**: finetune a classifier on top of the Stage 2 backbone
 
 ---
 
@@ -33,7 +33,7 @@ conda activate adclip
 pip install -e .
 ```
 
-주요 의존성: `pytorch=2.3.1`, `monai>=1.3.0`, `transformers>=4.41.0`, `open-clip-torch>=2.24.0`
+Key dependencies: `pytorch=2.3.1`, `monai>=1.3.0`, `transformers>=4.41.0`, `open-clip-torch>=2.24.0`
 
 ---
 
@@ -98,7 +98,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
 
 ### SupCon (CL + SupCon + MAE)
 
-마지막 hook layer에 disease label 기반 Supervised Contrastive Loss를 추가. 분류기 없이 representation 자체가 label-aware하게 학습된다. Validation은 linear probe(LogisticRegression)로 모니터링.
+Adds a disease-label-based Supervised Contrastive Loss on the last hook layer. The representation itself is trained to be label-aware without a classifier. Validation is monitored with a linear probe (LogisticRegression).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supcon.py \
@@ -128,99 +128,122 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supcon.py \
   --out-dir result/stage2/experiment_name
 ```
 
-### Stage 2 모드 옵션
+### Stage 2 Mode Options
 
-#### Reconstruction 모드
+#### Reconstruction mode
 
-| 옵션 | 설명 |
-|------|------|
-| `--recon-branch cls` | CLS 토큰 3개만 복원 (dimension-wise masking). 가볍고 빠름 |
-| `--recon-branch patch` | 전체 patch + SNP 시퀀스 복원 (token-wise masking). 더 풍부한 표현 학습 |
-| `--recon-branch slice` | per-slice patch token 복원. 2D encoder에서 slice별 토큰을 직접 사용 |
-| `--recon-branch raw` | per-slice raw pixel patch 복원. 2D encoder 전용 |
-| `--no-recon` | MAE 비활성화 → **contrastive-only** 모드 |
+| Option | Description |
+|--------|-------------|
+| `--recon-branch cls` | Reconstruct only the 3 CLS tokens (dimension-wise masking). Light and fast |
+| `--recon-branch patch` | Reconstruct the full patch + SNP sequence (token-wise masking). Learns richer representations |
+| `--recon-branch slice` | Reconstruct per-slice patch tokens. Uses the per-slice tokens from a 2D encoder directly |
+| `--recon-branch raw` | Reconstruct per-slice raw pixel patches. 2D encoder only |
+| `--no-recon` | Disable MAE → **contrastive-only** mode |
 
-#### Contrastive 모드
+#### Contrastive mode
 
-| 옵션 | 설명 |
-|------|------|
-| (기본) | T1-PET 페어만 contrastive learning |
-| `--snp-contrastive` | SNP도 contrastive에 포함 → T1-PET, T1-SNP, PET-SNP 3쌍 |
+| Option | Description |
+|--------|-------------|
+| (default) | Contrastive learning on the T1–PET pair only |
+| `--snp-contrastive` | Include SNP in contrastive learning → 3 pairs: T1–PET, T1–SNP, PET–SNP |
 
-#### Modality Ablation
+#### Modality ablation
 
-| 옵션 | 설명 |
-|------|------|
-| `--no-snp` | SNP를 완전히 제거하고 T1+PET 2-modality로 학습 |
+| Option | Description |
+|--------|-------------|
+| `--no-snp` | Drop SNP entirely and train as a 2-modality (T1+PET) setup |
 
 #### MAE Variant
 
-| 옵션 | 설명 |
-|------|------|
-| `--mae-type latent` | 기본 LatentMAE (shared encoder + shared decoder) |
-| `--mae-type crossmodal` | `train_stage2_multimodal_supcon.py` / `train_stage3_finetune.py`에서 지원. Shared encoder + split decoder 구조의 `CrossModalPatchMAE` |
-| `--shared-decoder` | crossmodal 모드에서 T1/PET decoder 공유 |
-| `--mae-dec-heads`, `--mae-dec-mlp-ratio` | crossmodal decoder 구조 세부 조정 |
+| Option | Description |
+|--------|-------------|
+| `--mae-type latent` | Default LatentMAE (shared encoder + shared decoder) |
+| `--mae-type crossmodal` | `CrossModalPatchMAE`: shared encoder + split decoder. Supported in `train_stage2_multimodal_supcon.py` / `train_stage3_finetune.py` |
+| `--shared-decoder` | Share the T1/PET decoder in crossmodal mode (ablation) |
+| `--mae-dec-heads`, `--mae-dec-mlp-ratio` | crossmodal decoder heads / FFN ratio |
+| `--mae-dec-pos-embed` | Re-inject sin/cos positional embeddings before the decoder (vanilla MAE, He et al. 2022). Off by default |
+| `--detach-recon-target` | Apply stop-gradient to the reconstruction target → prevents representation collapse. Only affects `latent`/`crossmodal` (RawPixel/PatchFeature already detach). This is the switch for the **Detach vs. Non-Detach** ablation |
 
-#### SupCon 모드 (`--supcon-mode`, supcon 스크립트 전용)
+#### Decoder Design Ablation (crossmodal only)
 
-| 값 | L6 | L9 | L12 (마지막) |
-|----|----|----|-------------|
-| `add` (기본) | InfoNCE | InfoNCE | InfoNCE + SupCon |
-| `replace` | InfoNCE | InfoNCE | SupCon만 |
+Options to compare MultiMAE / CAV-MAE-style decoder designs as variants A/B/C.
 
-#### Classifier 위치 (supervised 전용)
+| Option | Values | Description |
+|--------|--------|-------------|
+| `--decoder-context` | `own` (default) / `full` | `own` = each decoder sees only its own modality subsequence (A). `full` = decoder attends to the whole encoded sequence (B/C) |
+| `--decoder-arch` | `split` (default) / `joint` | `split` = separate T1/PET decoders (A/B). `joint` = single decoder + per-modality head (C) |
+| `--dec-mod-embed` | flag | Re-inject modality embeddings at the decoder input (recommended for B/C) |
 
-| `--classifier-position` | 구조 | 특징 |
-|--------------------------|------|------|
-| `encoder_cls` | 12th layer CLS → VarLenTransformerClassifier | Contrastive와 gradient 분리 |
-| `mae_encoder` | CLS → MAE encoder (unmasked) → MLP | Cross-modal fusion 활용. `--no-recon`과 비호환 |
+#### SupCon mode (`--supcon-mode`, supcon script only)
 
-#### Loss 결합 전략
+| Value | L6 | L9 | L12 (last) |
+|-------|----|----|------------|
+| `add` (default) | InfoNCE | InfoNCE | InfoNCE + SupCon |
+| `replace` | InfoNCE | InfoNCE | SupCon only |
 
-| `--loss-weighting` | 설명 |
-|---------------------|------|
-| `fixed` | `--recon-weight`, `--cls-weight`로 수동 가중치 |
-| `kendall` | Homoscedastic uncertainty (Kendall et al. CVPR 2018). 가중치 자동 학습 |
-| `softplus` | Softplus-parameterized 학습가능 가중치 + inverse regularizer |
+Use `--supcon-temperature` to set a dedicated SupCon temperature (falls back to `--temperature` if unset).
 
-#### Encoder 선택
+#### Inter-modal Consistency CL (supcon script only)
 
-| `--t1-encoder` / `--pet-encoder` | 설명 |
-|-----------------------------------|------|
-| `biomedclip2d` | BioMedCLIP 2D ViT. 3D→2D slice 평균 |
-| `dinov2_2d` | DINOv2 (facebook/dinov2-base) 기반 2D. HuggingFace 로드 |
-| `distanceloss3d` | MONAI 기반 3D ViT (T1 전용) |
-| `vit3d` | 커스텀 3D ViT |
+A consistency contrastive loss that treats the same modality as positives (SupCon with modality identity as the label). Applied per hook layer.
 
-#### LoRA 설정
+| Option | Description |
+|--------|-------------|
+| `--inter-modal-cl-weight` | Weight. `0` = disabled (default) |
+| `--inter-modal-cl-temperature` | Temperature (default 0.07) |
+
+#### Classifier position (supervised only)
+
+| `--classifier-position` | Structure | Notes |
+|--------------------------|-----------|-------|
+| `encoder_cls` | 12th-layer CLS → VarLenTransformerClassifier | Gradient separated from contrastive |
+| `mae_encoder` | CLS → MAE encoder (unmasked) → MLP | Leverages cross-modal fusion. Incompatible with `--no-recon` |
+
+#### Loss combination strategy
+
+| `--loss-weighting` | Description |
+|---------------------|-------------|
+| `fixed` | Manual weights via `--recon-weight`, `--cls-weight` |
+| `kendall` | Homoscedastic uncertainty (Kendall et al., CVPR 2018). Weights learned automatically |
+| `softplus` | Softplus-parameterized learnable weights + inverse regularizer |
+
+#### Encoder choice
+
+| `--t1-encoder` / `--pet-encoder` | Description |
+|-----------------------------------|-------------|
+| `biomedclip2d` | BioMedCLIP 2D ViT. Averages 3D→2D slices |
+| `dinov2_2d` | DINOv2-based (facebook/dinov2-base) 2D. Loaded from HuggingFace |
+| `distanceloss3d` | MONAI-based 3D ViT (T1 only) |
+| `vit3d` | Custom 3D ViT |
+
+#### LoRA settings
 
 ```bash
---lora-target hook     # hook-layers에만 LoRA 삽입
---lora-target all      # 전체 encoder 블록에 LoRA 삽입
+--lora-target hook     # insert LoRA only in hook-layers
+--lora-target all      # insert LoRA in all encoder blocks
 --lora-r 32            # LoRA rank
 --lora-alpha 64        # LoRA alpha (scaling = alpha/r)
 ```
 
-#### MAE 설정
+#### MAE settings
 
 ```bash
---mae-depth 4          # encoder/decoder 공통 depth (fallback)
---mae-enc-depth 4      # MAE encoder depth (개별 지정)
---mae-dec-depth 2      # MAE decoder depth (개별 지정, 비대칭 가능)
+--mae-depth 4          # shared encoder/decoder depth (fallback)
+--mae-enc-depth 4      # MAE encoder depth (explicit)
+--mae-dec-depth 2      # MAE decoder depth (explicit; can be asymmetric)
 --mae-heads 8          # attention heads
 --embed-dim 768        # encoder output dimension
 ```
 
-#### Masking Schedule
+#### Masking schedule
 
 ```bash
---mask-start 0.50    # warmup 시작 mask ratio
---mask-mid 0.75      # warmup 종료 시 ratio
---mask-end 0.90      # 최종 ratio
---warmup-epochs 30   # warmup 기간 (full-modal only)
---synth-missing-prob 0.3              # 전체 modality 랜덤 마스킹 확률
---synth-missing-warmup-epochs 50      # synth missing 시작 시점
+--mask-start 0.50    # mask ratio at warmup start
+--mask-mid 0.75      # mask ratio at warmup end
+--mask-end 0.90      # final mask ratio
+--warmup-epochs 30   # warmup length (full-modal only)
+--synth-missing-prob 0.3              # probability of randomly masking a whole modality
+--synth-missing-warmup-epochs 50      # epoch at which synthetic missing starts
 ```
 
 ---
@@ -248,46 +271,46 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
   --out-dir result/adnc/experiment/fold0
 ```
 
-> **중요**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r`, `--lora-alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-depth` 등은 Stage2 학습 시와 **동일하게** 설정해야 checkpoint 로딩이 성공한다.
+> **Important**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r`, `--lora-alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-depth`, etc. must be set **identically** to Stage 2 training for checkpoint loading to succeed.
 
-추가로 crossmodal / ablation 실험을 불러올 때는 `--mae-type`, `--mae-dec-heads`, `--mae-dec-mlp-ratio`, `--shared-decoder`, `--no-snp`도 Stage2와 맞춰야 한다.
+When loading crossmodal / ablation experiments, `--mae-type`, `--mae-dec-heads`, `--mae-dec-mlp-ratio`, `--shared-decoder`, and `--no-snp` must also match Stage 2.
 
-### Stage 3 모드 옵션
+### Stage 3 Mode Options
 
-#### Classifier 모드 (`--classifier-mode`)
+#### Classifier mode (`--classifier-mode`)
 
-| 모드 | 구조 | 설명 |
-|------|------|------|
-| `mae_encoder` | patch tokens → MAE encoder → mean pool → MLP | MAE cross-modal attention으로 fusion. **기본값** |
-| `cls_mean` | modality CLS tokens → pooling → MLP | 단순 CLS 집약. 더 가벼움 |
-| `transformer` | modality CLS tokens → small Transformer → masked mean pool → Linear | missing modality를 key padding mask로 제외 |
+| Mode | Structure | Description |
+|------|-----------|-------------|
+| `mae_encoder` | patch tokens → MAE encoder → mean pool → MLP | Fusion via MAE cross-modal attention. **Default** |
+| `cls_mean` | modality CLS tokens → pooling → MLP | Simple CLS aggregation. Lighter |
+| `transformer` | modality CLS tokens → small Transformer → masked mean pool → Linear | Excludes missing modalities via a key padding mask |
 
-#### MLP Head (`--mlp-hidden-dim`)
+#### MLP head (`--mlp-hidden-dim`)
 
-| 값 | 구조 | 용도 |
-|----|------|------|
+| Value | Structure | Use |
+|-------|-----------|-----|
 | `0` | Linear(768 → 1) | **Linear probing** |
-| `256` (기본) | Linear(768→256) → LN → GELU → Dropout → Linear(256→1) | 1-hidden MLP |
+| `256` (default) | Linear(768→256) → LN → GELU → Dropout → Linear(256→1) | 1-hidden MLP |
 | `512 256` | Linear(768→512) → LN → GELU → Dropout → Linear(512→256) → LN → GELU → Dropout → Linear(256→1) | multi-hidden MLP |
 
-#### Unfreeze 전략 (`--unfreeze`)
+#### Unfreeze strategy (`--unfreeze`)
 
-복수 조합 가능.
+Multiple values can be combined.
 
-| 값 | 학습 대상 | 용도 |
-|----|----------|------|
-| (미지정) | classifier만 | Linear probing / MLP-only |
-| `lora` | MAE encoder에 LoRA 삽입 + mod/mask embedding | **추천** |
-| `mae` | MAE encoder 전체 + mod/mask embedding | 중간 비용 |
-| `enc_lora` | modality encoder의 기존 LoRA A,B 행렬 | Stage2 LoRA 미세조정 |
-| `full` | 전체 backbone | 과적합 주의 |
+| Value | Trained parameters | Use |
+|-------|--------------------|-----|
+| (unset) | classifier only | Linear probing / MLP-only |
+| `lora` | LoRA in the MAE encoder + mod/mask embeddings | **Recommended** |
+| `mae` | the entire MAE encoder + mod/mask embeddings | Medium cost |
+| `enc_lora` | the existing LoRA A,B matrices of the modality encoders | Fine-tune Stage 2 LoRA |
+| `full` | the entire backbone | Watch for overfitting |
 
 ```bash
---unfreeze lora              # MAE LoRA만 (추천)
+--unfreeze lora              # MAE LoRA only (recommended)
 --unfreeze lora enc_lora     # MAE LoRA + encoder LoRA
 ```
 
-#### Transformer Classifier (`--classifier-mode transformer`)
+#### Transformer classifier (`--classifier-mode transformer`)
 
 ```bash
 --tf-cls-depth 2
@@ -296,13 +319,23 @@ CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
 --tf-cls-drop 0.1
 ```
 
+#### Transfer / Warm-start (`--init-ckpt`)
+
+Warm-start the **entire** backbone+classifier from an existing Stage 3 checkpoint. It is applied **after** `--stage2-ckpt` loading (overwriting it) with `strict=False`, so the architecture must match. Example: initialize pMCI/sMCI finetuning from a Stage 3 checkpoint trained on AD/NC.
+
+```bash
+--init-ckpt result/adnc/experiment/fold0/best_auc_stage3.pt
+```
+
+> Also supported: `--grad-accum` (gradient accumulation), `--threshold-sweep` (validation-based threshold search), and `--test-only` (evaluate on test without training).
+
 ---
 
 ## Visualization
 
-### t-SNE / UMAP 시각화
+### t-SNE / UMAP
 
-Stage2 checkpoint의 representation quality를 확인. 색상=disease class, 마커=modality.
+Inspect the representation quality of a Stage 2 checkpoint. Color = disease class, marker = modality.
 
 ```bash
 python scripts/analysis/visualize.py \
@@ -314,7 +347,7 @@ python scripts/analysis/visualize.py \
   --gpu 0
 ```
 
-### Representation Quality / Local Consistency 평가
+### Representation Quality / Local Consistency
 
 ```bash
 python scripts/analysis/evaluate_representation.py \
@@ -338,11 +371,11 @@ ADNI2,002_S_5018,bl,AD,/path/to/t1.nii.gz,/path/to/pet.nii.gz,002_S_5018
 ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 ```
 
-- `t1_path`, `pet_path`: NIfTI 절대경로. Missing이면 비워둠/NaN
-- `snp`: subject ID → SNP .pt 파일에서 매칭
-- `label`: AD, CN (또는 pMCI, sMCI)
+- `t1_path`, `pet_path`: absolute NIfTI paths. Leave blank / NaN if missing
+- `snp`: subject ID → matched against the SNP `.pt` file
+- `label`: AD, CN (or pMCI, sMCI)
 
-### SNP .pt 파일
+### SNP `.pt` file
 
 ```python
 {
@@ -359,16 +392,16 @@ ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 
 ## Checkpoints And Outputs
 
-### 파일명 규칙
+### Filename conventions
 
-| 스크립트 | Best checkpoint | 추가 산출물 |
-|---------|-----------------|-------------|
+| Script | Best checkpoint | Additional outputs |
+|--------|-----------------|--------------------|
 | `train_stage2_multimodal.py` | `best_stage2.pt` | `latest_stage2.pt`, `stage2_epochXXX.pt` |
 | `train_stage2_multimodal_supervised.py` | `best_stage2_sup.pt` | `latest_stage2_sup.pt`, `last_stage2_sup.pt`, `test_result.json` |
 | `train_stage2_multimodal_supcon.py` | `best_auc_stage2_supcon.pt`, `best_acc_stage2_supcon.pt` | `latest_stage2_supcon.pt`, `last_stage2_supcon.pt`, `test_result.json` |
 | `train_stage3_finetune.py` | `best_auc_stage3.pt`, `best_acc_stage3.pt` | `last_stage3.pt`, `test_result.json` |
 
-### 공통 checkpoint payload
+### Common checkpoint payload
 
 ```python
 {
@@ -380,11 +413,11 @@ ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 }
 ```
 
-- supervised / stage3 계열은 `classifier` state_dict가 추가된다.
-- supcon 계열은 `best_auc`, `best_acc`, `probe_auc`, `probe_acc` 같은 linear-probe 메타데이터가 추가된다.
-- stage3 계열은 `val_auc`, `val_acc`를 함께 저장한다.
+- supervised / stage3 variants add a `classifier` state_dict.
+- supcon variants add linear-probe metadata such as `best_auc`, `best_acc`, `probe_auc`, `probe_acc`.
+- stage3 variants also store `val_auc`, `val_acc`.
 
-### Test 결과 JSON 형식
+### Test result JSON format
 
 `train_stage2_multimodal_supervised.py`:
 
