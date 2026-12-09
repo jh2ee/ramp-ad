@@ -1,27 +1,63 @@
-# ADCLIP: Multimodal Alzheimer's Disease Classification
+# ADCLIP: Robust Multimodal Self-Supervised Learning for Alzheimer's Disease Diagnosis under Incomplete Modality Availability
 
-A framework for binary classification of Alzheimer's Disease (AD) vs. Cognitively Normal (CN) by combining three modalities: T1 MRI, PET, and SNP (genomics).
+A framework that integrates **T1 MRI, amyloid PET, and SNP (genomics)** for Alzheimer's disease analysis and stays robust when modalities are missing at inference time.
 
-**Core idea**: Align cross-modal representations with Multi-layer Contrastive Learning + a Latent Masked Autoencoder (MAE), and achieve classification that stays robust under missing modalities.
+**Core idea**: label-free multimodal self-supervised pretraining that combines **MRI–PET contrastive alignment** with **masked latent prediction** (predicting masked *latent* features rather than raw intensities), using available SNP as genetic context. The learned modality-specific representations are then adapted to downstream tasks through **availability-aware fusion**.
+
+Two downstream tasks:
+- **AD / CN** — Alzheimer's dementia vs. cognitively normal
+- **pMCI / sMCI** — progressive vs. stable mild cognitive impairment (MCI-to-AD conversion within 36 months)
+
+> This repository accompanies the M.S. thesis *"Robust Multimodal Self-Supervised Learning for Alzheimer's Disease Diagnosis under Incomplete Modality Availability"* (Hanyang University). It contains the ADCLIP framework plus the comparison baselines used in the study.
 
 ---
 
 ## Pipeline
 
 ```
-Stage 2 (Pretraining)                    Stage 3 (Finetuning)
-┌─────────────────────────┐              ┌──────────────────────┐
-│ T1 ─┐                   │              │ Stage2 checkpoint    │
-│ PET ─┼→ Contrastive     │   ckpt       │    ↓                 │
-│ SNP ─┘  + MAE Recon     │ ──────────→  │ Classifier head      │
-│      (+ SupCon / Cls)   │              │ (freeze/unfreeze)    │
-└─────────────────────────┘              └──────────────────────┘
+Stage 1 (Pretraining, label-free)          Stage 2 (Downstream adaptation)
+┌──────────────────────────────┐           ┌──────────────────────────────┐
+│ T1 ─┐                        │           │ pretrained checkpoint        │
+│ PET ─┼→ MRI–PET contrastive  │   ckpt    │    ↓                         │
+│ SNP ─┘  + masked latent pred │ ────────→ │ availability-aware fusion    │
+│   (patch + modality masking) │           │ → classifier (AD/CN, MCI)    │
+└──────────────────────────────┘           └──────────────────────────────┘
 ```
 
-- **Stage 2 Unsupervised**: Contrastive + MAE reconstruction only
-- **Stage 2 Supervised**: the above + a classification branch (joint training)
-- **Stage 2 SupCon**: the above + a Supervised Contrastive Loss on the last hook layer
-- **Stage 3**: finetune a classifier on top of the Stage 2 backbone
+- **Stage 1 — Pretraining** ([`scripts/pretrain.py`](scripts/pretrain.py)): MRI–PET contrastive + masked latent prediction. Runs label-free (SSL) or with an optional label-aware Supervised Contrastive (SupCon) term.
+- **Stage 2 — Finetuning** ([`scripts/finetune.py`](scripts/finetune.py)): load the pretrained backbone and train an availability-aware fusion classifier. For pMCI/sMCI, initialize from the corresponding AD/CN model (`--init-ckpt`).
+
+---
+
+## Data
+
+All multimodal pretraining and downstream experiments use **baseline observations from ADNI**. Modality-specific encoders are initialized separately on larger neuroimaging collections.
+
+| Purpose | Data |
+|---------|------|
+| MRI encoder init | 6,811 unlabeled T1 volumes (OASIS-1/2, IXI, two private cohorts) |
+| PET encoder init | 4,094 amyloid PET volumes from 1,837 ADNI participants |
+| Multimodal pretraining | all eligible ADNI baseline observations (complete + naturally incomplete), excluding held-out test subjects |
+| Downstream — AD/CN | 1,296 ADNI participants |
+| Downstream — pMCI/sMCI | 662 ADNI participants (36-month conversion window via VISCODE2) |
+
+**Modality availability (downstream cohorts):**
+
+| Cohort | Complete (MRI+PET+SNP) | Incomplete (1–2 modalities) |
+|--------|------------------------|------------------------------|
+| AD/CN | 182 (14.0%) | 1,114 (86.0%) |
+| pMCI/sMCI | 114 (17.2%) | 548 (82.8%) |
+
+Evaluation uses **5-fold cross-validation** on a development cohort with a **strictly held-out test set** per task.
+
+### Preprocessing
+
+- **MRI**: CIVET pipeline — N3 bias-field correction, linear registration to MNI152 (1 mm isotropic), skull-stripping (BET) → 181×217×181.
+- **PET**: ¹⁸F-florbetapir (AV45) / ¹⁸F-florbetaben (FBB) / ¹¹C-PiB co-registered to the preprocessed T1, resampled to MNI152 (2 mm), voxel-wise SUVR (whole-cerebellum reference) with tracer-specific Centiloid conversion.
+- Both MRI and PET are resampled to **128×128×128** (cubic-spline, anti-aliased) and normalized to [0, 1].
+- **Genetic**: SNPs from ten AD-associated genes (ABCA7, APOE, BIN1, CLU, CR1, PICALM, MS4A6A, CD33, MS4A4E, CD2AP) encoded as diploid symbolic sequences and tokenized with overlapping 4-mers.
+
+See [Data Format](#data-format) for the CSV / SNP `.pt` layout expected by the code.
 
 ---
 
@@ -37,327 +73,229 @@ Key dependencies: `pytorch=2.3.1`, `monai>=1.3.0`, `transformers>=4.41.0`, `open
 
 ---
 
-## Stage 2: Multimodal Pretraining
-
-### Unsupervised (CL + MAE)
+## Stage 1: Multimodal Pretraining
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal.py \
-  --csv /path/to/train.csv \
-  --snp-pt-path /path/to/10gene.pt \
-  --snp-lstm-ckpt /path/to/lstm_checkpoint.pt \
-  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
-  --snp-dnabert-config /path/to/bert-config-4/config.json \
-  --t1-encoder biomedclip2d \
-  --t1-ckpt /path/to/t1_pretrained.pth \
-  --t1-img-size 128 128 128 \
-  --pet-encoder biomedclip2d \
-  --pet-ckpt /path/to/pet_pretrained.pth \
-  --pet-img-size 128 128 128 \
-  --freeze-encoder snp \
-  --hook-layers 6 9 12 \
-  --contrastive-weights 1.0 2.0 4.0 \
-  --recon-branch patch --recon-weight 1.0 \
-  --lora-target all --lora-r 32 --lora-alpha 64 \
-  --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
-  --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
-  --epochs 1000 --lr 1e-4 --batch-size 12 \
-  --grad-ckp \
-  --out-dir result/stage2/experiment_name
-```
-
-### Supervised (CL + MAE + Classification)
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supervised.py \
+CUDA_VISIBLE_DEVICES=0 python scripts/pretrain.py \
   --csv /path/to/train.csv \
   --val-csv /path/to/val.csv \
   --snp-pt-path /path/to/10gene.pt \
   --snp-lstm-ckpt /path/to/lstm_checkpoint.pt \
   --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
   --snp-dnabert-config /path/to/bert-config-4/config.json \
-  --t1-encoder biomedclip2d \
-  --t1-ckpt /path/to/t1_pretrained.pth \
-  --t1-img-size 128 128 128 \
-  --pet-encoder biomedclip2d \
-  --pet-ckpt /path/to/pet_pretrained.pth \
-  --pet-img-size 128 128 128 \
+  --t1-encoder biomedclip2d --t1-ckpt /path/to/t1_pretrained.pth --t1-img-size 128 128 128 \
+  --pet-encoder biomedclip2d --pet-ckpt /path/to/pet_pretrained.pth --pet-img-size 128 128 128 \
   --freeze-encoder snp \
-  --hook-layers 6 9 12 \
-  --contrastive-weights 1.0 2.0 4.0 \
-  --recon-branch patch --recon-weight 1.0 \
-  --classifier-position mae_encoder \
-  --loss-weighting kendall \
-  --lora-target all --lora-r 32 --lora-alpha 64 \
-  --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
-  --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
-  --epochs 1000 --lr 1e-4 --batch-size 12 \
-  --grad-ckp --patience 50 \
-  --out-dir result/stage2/experiment_name
-```
-
-### SupCon (CL + SupCon + MAE)
-
-Adds a disease-label-based Supervised Contrastive Loss on the last hook layer. The representation itself is trained to be label-aware without a classifier. Validation is monitored with a linear probe (LogisticRegression).
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/train_stage2_multimodal_supcon.py \
-  --csv /path/to/train.csv \
-  --val-csv /path/to/val.csv \
-  --snp-pt-path /path/to/10gene.pt \
-  --snp-lstm-ckpt /path/to/lstm_checkpoint.pt \
-  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
-  --snp-dnabert-config /path/to/bert-config-4/config.json \
-  --t1-encoder biomedclip2d \
-  --t1-ckpt /path/to/t1_pretrained.pth \
-  --t1-img-size 128 128 128 \
-  --pet-encoder biomedclip2d \
-  --pet-ckpt /path/to/pet_pretrained.pth \
-  --pet-img-size 128 128 128 \
-  --freeze-encoder snp \
-  --hook-layers 6 9 12 \
-  --contrastive-weights 1.0 2.0 4.0 \
-  --supcon-mode add --supcon-weight 1.0 --supcon-temperature 0.15 \
-  --recon-branch patch --recon-weight 1.0 \
-  --loss-weighting kendall \
+  --hook-layers 6 9 12 --contrastive-weights 1.0 2.0 4.0 \
+  --mae-type crossmodal --recon-branch patch --recon-weight 1.0 --detach-recon-target \
   --lora-target hook --lora-r 32 --lora-alpha 64 \
   --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
   --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
-  --epochs 1000 --lr 3e-4 --batch-size 12 \
+  --epochs 300 --lr 3e-4 --batch-size 20 \
   --grad-ckp --patience 100 \
   --out-dir result/stage2/experiment_name
 ```
 
-### Stage 2 Mode Options
+To add the label-aware SupCon term on the last hook layer, pass `--supcon-mode add --supcon-weight 1.0 --supcon-temperature 0.15`. Validation is monitored with a linear probe (LogisticRegression).
 
-#### Reconstruction mode
+### Pretraining options
 
-| Option | Description |
-|--------|-------------|
-| `--recon-branch cls` | Reconstruct only the 3 CLS tokens (dimension-wise masking). Light and fast |
-| `--recon-branch patch` | Reconstruct the full patch + SNP sequence (token-wise masking). Learns richer representations |
-| `--recon-branch slice` | Reconstruct per-slice patch tokens. Uses the per-slice tokens from a 2D encoder directly |
-| `--recon-branch raw` | Reconstruct per-slice raw pixel patches. 2D encoder only |
-| `--no-recon` | Disable MAE → **contrastive-only** mode |
-
-#### Contrastive mode
+#### Reconstruction / prediction target (`--recon-branch`)
 
 | Option | Description |
 |--------|-------------|
-| (default) | Contrastive learning on the T1–PET pair only |
-| `--snp-contrastive` | Include SNP in contrastive learning → 3 pairs: T1–PET, T1–SNP, PET–SNP |
+| `cls` | Reconstruct only the 3 CLS tokens (dimension-wise masking). Light and fast |
+| `patch` | Predict the full patch + SNP latent sequence (token-wise masking). Richer representations |
+| `slice` | Per-slice patch tokens (2D encoders) |
+| `raw` | Per-slice **raw pixel** patches (image-space prediction; 2D encoders only) |
+| `--no-recon` | Disable prediction → contrastive-only |
 
-#### Modality ablation
-
-| Option | Description |
-|--------|-------------|
-| `--no-snp` | Drop SNP entirely and train as a 2-modality (T1+PET) setup |
-
-#### MAE Variant
+#### MAE variant & decoder design
 
 | Option | Description |
 |--------|-------------|
-| `--mae-type latent` | Default LatentMAE (shared encoder + shared decoder) |
-| `--mae-type crossmodal` | `CrossModalPatchMAE`: shared encoder + split decoder. Supported in `train_stage2_multimodal_supcon.py` / `train_stage3_finetune.py` |
-| `--shared-decoder` | Share the T1/PET decoder in crossmodal mode (ablation) |
-| `--mae-dec-heads`, `--mae-dec-mlp-ratio` | crossmodal decoder heads / FFN ratio |
-| `--mae-dec-pos-embed` | Re-inject sin/cos positional embeddings before the decoder (vanilla MAE, He et al. 2022). Off by default |
-| `--detach-recon-target` | Apply stop-gradient to the reconstruction target → prevents representation collapse. Only affects `latent`/`crossmodal` (RawPixel/PatchFeature already detach). This is the switch for the **Detach vs. Non-Detach** ablation |
+| `--mae-type latent` | LatentMAE (shared encoder + shared decoder) |
+| `--mae-type crossmodal` | `CrossModalPatchMAE`: shared encoder + split decoder (the thesis framework) |
+| `--shared-decoder` | Share the T1/PET decoder (ablation) |
+| `--mae-dec-heads`, `--mae-dec-mlp-ratio` | Crossmodal decoder heads / FFN ratio |
+| `--mae-dec-pos-embed` | Re-inject sin/cos positional embeddings before the decoder (vanilla MAE, He et al. 2022) |
+| `--detach-recon-target` | Stop-gradient on the prediction target (prevents representation collapse). The **Detach vs. Non-Detach** switch |
 
-#### Decoder Design Ablation (crossmodal only)
+Decoder-design ablation (crossmodal, MultiMAE / CAV-MAE style): `--decoder-context {own,full}`, `--decoder-arch {split,joint}`, `--dec-mod-embed`.
 
-Options to compare MultiMAE / CAV-MAE-style decoder designs as variants A/B/C.
-
-| Option | Values | Description |
-|--------|--------|-------------|
-| `--decoder-context` | `own` (default) / `full` | `own` = each decoder sees only its own modality subsequence (A). `full` = decoder attends to the whole encoded sequence (B/C) |
-| `--decoder-arch` | `split` (default) / `joint` | `split` = separate T1/PET decoders (A/B). `joint` = single decoder + per-modality head (C) |
-| `--dec-mod-embed` | flag | Re-inject modality embeddings at the decoder input (recommended for B/C) |
-
-#### SupCon mode (`--supcon-mode`, supcon script only)
-
-| Value | L6 | L9 | L12 (last) |
-|-------|----|----|------------|
-| `add` (default) | InfoNCE | InfoNCE | InfoNCE + SupCon |
-| `replace` | InfoNCE | InfoNCE | SupCon only |
-
-Use `--supcon-temperature` to set a dedicated SupCon temperature (falls back to `--temperature` if unset).
-
-#### Inter-modal Consistency CL (supcon script only)
-
-A consistency contrastive loss that treats the same modality as positives (SupCon with modality identity as the label). Applied per hook layer.
+#### Contrastive / SupCon / inter-modal
 
 | Option | Description |
 |--------|-------------|
-| `--inter-modal-cl-weight` | Weight. `0` = disabled (default) |
-| `--inter-modal-cl-temperature` | Temperature (default 0.07) |
+| (default) | MRI–PET contrastive only |
+| `--snp-contrastive` | Add T1–SNP and PET–SNP pairs |
+| `--supcon-mode {add,replace}` `--supcon-weight` `--supcon-temperature` | Label-aware SupCon on the last hook layer |
+| `--inter-modal-cl-weight` `--inter-modal-cl-temperature` | Consistency CL treating same modality as positives (`0` = off) |
+| `--loss-weighting {fixed,kendall,softplus}` | How contrastive and prediction losses are combined |
 
-#### Classifier position (supervised only)
+#### Modality & masking
 
-| `--classifier-position` | Structure | Notes |
-|--------------------------|-----------|-------|
-| `encoder_cls` | 12th-layer CLS → VarLenTransformerClassifier | Gradient separated from contrastive |
-| `mae_encoder` | CLS → MAE encoder (unmasked) → MLP | Leverages cross-modal fusion. Incompatible with `--no-recon` |
+```bash
+--no-snp                              # 2-modality (T1+PET) ablation
+--mask-start 0.50 --mask-mid 0.75 --mask-end 0.90   # patch-mask schedule
+--warmup-epochs 30                    # warmup (complete-modal only)
+--synth-missing-prob 0.3              # modality-level random masking probability
+--synth-missing-warmup-epochs 50      # when synthetic modality masking starts
+```
 
-#### Loss combination strategy
+#### Encoders (flexible — pretrained *or* from scratch)
 
-| `--loss-weighting` | Description |
-|---------------------|-------------|
-| `fixed` | Manual weights via `--recon-weight`, `--cls-weight` |
-| `kendall` | Homoscedastic uncertainty (Kendall et al., CVPR 2018). Weights learned automatically |
-| `softplus` | Softplus-parameterized learnable weights + inverse regularizer |
-
-#### Encoder choice
+Any encoder can be used for T1/PET, with or without a pretrained checkpoint. **Omit `--t1-ckpt` / `--pet-ckpt` to initialize from scratch** (or from the backbone's default HuggingFace weights for `dinov2_2d` / `biomedclip2d`).
 
 | `--t1-encoder` / `--pet-encoder` | Description |
 |-----------------------------------|-------------|
-| `biomedclip2d` | BioMedCLIP 2D ViT. Averages 3D→2D slices |
-| `dinov2_2d` | DINOv2-based (facebook/dinov2-base) 2D. Loaded from HuggingFace |
-| `distanceloss3d` | MONAI-based 3D ViT (T1 only) |
+| `biomedclip2d` | BioMedCLIP 2D ViT (3D→2D slice averaging) |
+| `dinov2_2d` | DINOv2 (facebook/dinov2-base), loaded from HuggingFace |
 | `vit3d` | Custom 3D ViT |
+| `distanceloss3d` | MONAI-based 3D ViT |
 
-#### LoRA settings
+SNP is always encoded by DNABERT + BiLSTM; `--snp-dnabert-dir` / `--snp-lstm-ckpt` are optional (omit for random init).
 
-```bash
---lora-target hook     # insert LoRA only in hook-layers
---lora-target all      # insert LoRA in all encoder blocks
---lora-r 32            # LoRA rank
---lora-alpha 64        # LoRA alpha (scaling = alpha/r)
-```
-
-#### MAE settings
+#### LoRA / MAE size
 
 ```bash
---mae-depth 4          # shared encoder/decoder depth (fallback)
---mae-enc-depth 4      # MAE encoder depth (explicit)
---mae-dec-depth 2      # MAE decoder depth (explicit; can be asymmetric)
---mae-heads 8          # attention heads
---embed-dim 768        # encoder output dimension
-```
-
-#### Masking schedule
-
-```bash
---mask-start 0.50    # mask ratio at warmup start
---mask-mid 0.75      # mask ratio at warmup end
---mask-end 0.90      # final mask ratio
---warmup-epochs 30   # warmup length (full-modal only)
---synth-missing-prob 0.3              # probability of randomly masking a whole modality
---synth-missing-warmup-epochs 50      # epoch at which synthetic missing starts
+--lora-target {hook,all} --lora-r 32 --lora-alpha 64   # parameter-efficient adaptation
+--mae-enc-depth 4 --mae-dec-depth 2 --mae-heads 8 --embed-dim 768
 ```
 
 ---
 
-## Stage 3: Downstream Finetuning
+## Stage 2: Downstream Finetuning
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python scripts/train_stage3_finetune.py \
-  --train-csv /path/to/train.csv \
-  --val-csv /path/to/val.csv \
-  --test-csv /path/to/test.csv \
+CUDA_VISIBLE_DEVICES=0 python scripts/finetune.py \
+  --train-csv /path/to/train.csv --val-csv /path/to/val.csv --test-csv /path/to/test.csv \
   --stage2-ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
   --snp-pt-path /path/to/10gene.pt \
   --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
   --snp-dnabert-config /path/to/bert-config-4/config.json \
   --t1-encoder biomedclip2d --pet-encoder biomedclip2d \
   --t1-img-size 128 128 128 --pet-img-size 128 128 128 \
-  --hook-layers 6 9 12 \
-  --lora-r 32 --lora-alpha 64 --freeze-encoder snp \
-  --classifier-mode mae_encoder \
-  --mlp-hidden-dim 256 \
-  --unfreeze lora \
-  --epochs 50 --lr 1e-3 \
-  --patience 10 \
+  --hook-layers 6 9 12 --lora-r 32 --lora-alpha 64 --freeze-encoder snp \
+  --classifier-mode mae_encoder --mlp-hidden-dim 256 --unfreeze lora \
+  --epochs 100 --lr 1e-3 --patience 20 \
   --out-dir result/adnc/experiment/fold0
 ```
 
-> **Important**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r`, `--lora-alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-depth`, etc. must be set **identically** to Stage 2 training for checkpoint loading to succeed.
+> **Reproduce the Stage 1 architecture exactly**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r/alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-type`, `--mae-enc-depth/--mae-dec-depth`, `--shared-decoder`, `--no-snp`, etc. must match the pretraining run for the checkpoint to load.
 
-When loading crossmodal / ablation experiments, `--mae-type`, `--mae-dec-heads`, `--mae-dec-mlp-ratio`, `--shared-decoder`, and `--no-snp` must also match Stage 2.
+### Options
 
-### Stage 3 Mode Options
+| Group | Option | Notes |
+|-------|--------|-------|
+| Classifier | `--classifier-mode {mae_encoder,cls_mean,transformer}` | `mae_encoder` (default) fuses patch tokens via the MAE encoder; `cls_mean` pools modality CLS; `transformer` masks out missing modalities |
+| Head | `--mlp-hidden-dim 0 / 256 / "512 256"` | `0` = linear probe; otherwise an MLP |
+| Unfreeze | `--unfreeze {lora,mae,enc_lora,full}` (combinable) | `lora` recommended; unset = classifier only |
+| Transfer | `--init-ckpt <stage3_ckpt>` | Warm-start the whole backbone+classifier from a Stage 2 checkpoint. **Used to initialize pMCI/sMCI from the AD/CN model** |
+| Misc | `--grad-accum`, `--threshold-sweep`, `--test-only` | gradient accumulation / val-based threshold search / eval-only |
 
-#### Classifier mode (`--classifier-mode`)
-
-| Mode | Structure | Description |
-|------|-----------|-------------|
-| `mae_encoder` | patch tokens → MAE encoder → mean pool → MLP | Fusion via MAE cross-modal attention. **Default** |
-| `cls_mean` | modality CLS tokens → pooling → MLP | Simple CLS aggregation. Lighter |
-| `transformer` | modality CLS tokens → small Transformer → masked mean pool → Linear | Excludes missing modalities via a key padding mask |
-
-#### MLP head (`--mlp-hidden-dim`)
-
-| Value | Structure | Use |
-|-------|-----------|-----|
-| `0` | Linear(768 → 1) | **Linear probing** |
-| `256` (default) | Linear(768→256) → LN → GELU → Dropout → Linear(256→1) | 1-hidden MLP |
-| `512 256` | Linear(768→512) → LN → GELU → Dropout → Linear(512→256) → LN → GELU → Dropout → Linear(256→1) | multi-hidden MLP |
-
-#### Unfreeze strategy (`--unfreeze`)
-
-Multiple values can be combined.
-
-| Value | Trained parameters | Use |
-|-------|--------------------|-----|
-| (unset) | classifier only | Linear probing / MLP-only |
-| `lora` | LoRA in the MAE encoder + mod/mask embeddings | **Recommended** |
-| `mae` | the entire MAE encoder + mod/mask embeddings | Medium cost |
-| `enc_lora` | the existing LoRA A,B matrices of the modality encoders | Fine-tune Stage 2 LoRA |
-| `full` | the entire backbone | Watch for overfitting |
-
-```bash
---unfreeze lora              # MAE LoRA only (recommended)
---unfreeze lora enc_lora     # MAE LoRA + encoder LoRA
-```
-
-#### Transformer classifier (`--classifier-mode transformer`)
-
-```bash
---tf-cls-depth 2
---tf-cls-heads 4
---tf-cls-mlp-ratio 4.0
---tf-cls-drop 0.1
-```
-
-#### Transfer / Warm-start (`--init-ckpt`)
-
-Warm-start the **entire** backbone+classifier from an existing Stage 3 checkpoint. It is applied **after** `--stage2-ckpt` loading (overwriting it) with `strict=False`, so the architecture must match. Example: initialize pMCI/sMCI finetuning from a Stage 3 checkpoint trained on AD/NC.
-
-```bash
---init-ckpt result/adnc/experiment/fold0/best_auc_stage3.pt
-```
-
-> Also supported: `--grad-accum` (gradient accumulation), `--threshold-sweep` (validation-based threshold search), and `--test-only` (evaluate on test without training).
+**pMCI/sMCI workflow**: train AD/CN first, then finetune pMCI/sMCI with `--init-ckpt <best AD/CN stage3 ckpt>` (same procedure is applied to all compared methods).
 
 ---
 
-## Visualization
-
-### t-SNE / UMAP
-
-Inspect the representation quality of a Stage 2 checkpoint. Color = disease class, marker = modality.
+## Visualization & Evaluation
 
 ```bash
-python scripts/analysis/visualize.py \
-  --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
+# t-SNE / UMAP of a pretrained checkpoint (color = class, marker = modality)
+python scripts/visualize.py --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
   --csv data_split/adnc_5fold/fold0_val.csv \
-  --snp-pt-path /path/to/10gene.pt \
-  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
-  --snp-dnabert-config /path/to/bert-config-4/config.json \
-  --gpu 0
+  --snp-pt-path /path/to/10gene.pt --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
+  --snp-dnabert-config /path/to/bert-config-4/config.json --gpu 0
+
+# representation quality / local consistency
+python scripts/evaluate.py --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
+  --csv data_split/adnc_5fold/fold0_test.csv \
+  --snp-pt-path /path/to/10gene.pt --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
+  --snp-dnabert-config /path/to/bert-config-4/config.json --gpu 0 --amp
 ```
 
-### Representation Quality / Local Consistency
+---
+
+## Comparison Baselines
+
+Missing-modality / multimodal-fusion methods re-implemented or adapted for comparison under the same ADNI protocol. **These are external methods, included here only for benchmarking** — please cite the original papers.
+
+### In-project fusion baselines
+
+mmFormer, ShaSpec, and Flex-MoE are built on the **same pretrained encoders** as ADCLIP via [`scripts/train_fusion_baselines.py`](scripts/train_fusion_baselines.py):
 
 ```bash
-python scripts/analysis/evaluate_representation.py \
-  --ckpt result/stage2/experiment/best_auc_stage2_supcon.pt \
-  --csv data_split/adnc_5fold/fold0_test.csv \
-  --snp-pt-path /path/to/10gene.pt \
-  --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
+python scripts/train_fusion_baselines.py --method {mmformer,shaspec,flexmoe} \
+  --csv /path/to/train.csv --val-csv /path/to/val.csv --test-csv /path/to/test.csv \
+  --t1-encoder biomedclip2d --pet-encoder biomedclip2d \
+  --snp-pt-path /path/to/10gene.pt --snp-dnabert-dir /path/to/dnabert/checkpoint-230000 \
   --snp-dnabert-config /path/to/bert-config-4/config.json \
-  --gpu 0 --amp
+  --out-dir result/fusion/method_name
+# post-hoc 6-metric evaluation across folds:
+python scripts/posthoc_fusion_baselines.py --help
 ```
+
+### Standalone baselines ([`baselines/`](baselines/))
+
+Each method keeps its original code under `baselines/<method>/` (data/results/checkpoints excluded; run scripts use `/path/to/...` placeholders). Typical entry points:
+
+```bash
+python baselines/3mt/train_multi.py --csv ...        # or: bash baselines/3mt/run_5fold_lora_gpu3.sh
+python baselines/dcfmnet/code/train.py --help
+python baselines/dftd/code2/train.py --help
+python baselines/imdl/train.py --help                # or: bash baselines/imdl/run_5fold.sh
+python baselines/maddi/train_multi.py --csv ...
+```
+
+### References
+
+| Method | Paper | Venue |
+|--------|-------|-------|
+| MADDi (`baselines/maddi`) | Multimodal attention-based deep learning for Alzheimer's disease diagnosis | JAMIA 2022 |
+| mmFormer (in-project) | mmFormer: Multimodal Medical Transformer for Incomplete Multimodal Learning of Brain Tumor Segmentation | MICCAI 2022 |
+| 3MT (`baselines/3mt`) | Cascaded Multi-Modal Mixing Transformers for Alzheimer's Disease Classification with Incomplete Data | NeuroImage 2023 |
+| DFTD (`baselines/dftd`) | Disentangle First Then Distill: A Unified Framework for Missing Modality Imputation and Alzheimer's Disease Diagnosis | IEEE TMI 2023 |
+| ShaSpec (in-project) | Multi-modal Learning with Missing Modality via Shared-Specific Feature Modelling | CVPR 2023 |
+| Flex-MoE (in-project) | Flex-MoE: Modeling Arbitrary Modality Combination via the Flexible Mixture-of-Experts | NeurIPS 2024 |
+| IMDL (`baselines/imdl`) | Incomplete Multi-modal Disentanglement Learning with Application to Alzheimer's Disease Diagnosis | IEEE TMI 2025 |
+| DCFMnet (`baselines/dcfmnet`) | Disentanglement and codebook learning-induced feature match network to diagnose neurodegenerative diseases on incomplete multimodal data | Pattern Recognition 2025 |
+
+---
+
+## Results
+
+5-fold cross-validation with a held-out test set per task (see the thesis for full tables).
+
+**Complete-modality (MRI+PET+SNP) performance (test AUC):**
+
+| Task | AUC |
+|------|-----|
+| AD / CN | 0.9718 |
+| pMCI / sMCI | 0.9096 |
+
+**Missing-modality robustness** — mean test AUC across five incomplete input combinations simulated at inference:
+
+| Task | Supervised baseline | ADCLIP |
+|------|---------------------|--------|
+| AD / CN | 0.8263 | **0.9038** |
+| pMCI / sMCI | 0.7491 | **0.7995** |
+
+**Training configuration (thesis Table 3):**
+
+| | Pretraining | Downstream |
+|--|-------------|------------|
+| Optimizer / scheduler | AdamW / cosine annealing | AdamW / cosine annealing |
+| Max epochs | 300 | 100 |
+| Batch size | 20 | 16 |
+| Learning rate | 3e-4 | 1e-3 |
+| Weight decay | 0.05 | 0.01 |
+| Patch-level masking | 75% | — |
+| Modality-level masking | 30% (complete only) | — |
+| Prediction loss weight (λ) | 3 | — |
+| LR / masking warmup (epochs) | 30 / 50 | — |
+| LoRA rank / alpha / target | 32 / 64 / blocks 6,9,12 | 32 / 64 / blocks 6,9,12 |
+| Early-stop patience | — | 20 |
+| Seed | 42 | 42 |
 
 ---
 
@@ -371,9 +309,9 @@ ADNI2,002_S_5018,bl,AD,/path/to/t1.nii.gz,/path/to/pet.nii.gz,002_S_5018
 ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 ```
 
-- `t1_path`, `pet_path`: absolute NIfTI paths. Leave blank / NaN if missing
-- `snp`: subject ID → matched against the SNP `.pt` file
-- `label`: AD, CN (or pMCI, sMCI)
+- `t1_path`, `pet_path`: absolute NIfTI paths. Leave blank / NaN if missing.
+- `snp`: subject ID → matched against the SNP `.pt` file.
+- `label`: AD, CN (or pMCI, sMCI).
 
 ### SNP `.pt` file
 
@@ -392,84 +330,19 @@ ADNI2,003_S_4152,bl,CN,/path/to/t1.nii.gz,,003_S_4152
 
 ## Checkpoints And Outputs
 
-### Filename conventions
-
 | Script | Best checkpoint | Additional outputs |
 |--------|-----------------|--------------------|
-| `train_stage2_multimodal.py` | `best_stage2.pt` | `latest_stage2.pt`, `stage2_epochXXX.pt` |
-| `train_stage2_multimodal_supervised.py` | `best_stage2_sup.pt` | `latest_stage2_sup.pt`, `last_stage2_sup.pt`, `test_result.json` |
-| `train_stage2_multimodal_supcon.py` | `best_auc_stage2_supcon.pt`, `best_acc_stage2_supcon.pt` | `latest_stage2_supcon.pt`, `last_stage2_supcon.pt`, `test_result.json` |
-| `train_stage3_finetune.py` | `best_auc_stage3.pt`, `best_acc_stage3.pt` | `last_stage3.pt`, `test_result.json` |
+| `scripts/pretrain.py` | `best_auc_stage2_supcon.pt`, `best_acc_stage2_supcon.pt` | `latest_stage2_supcon.pt`, `last_stage2_supcon.pt`, `test_result.json` |
+| `scripts/finetune.py` | `best_auc_stage3.pt`, `best_acc_stage3.pt` | `last_stage3.pt`, `test_result.json` |
 
-### Common checkpoint payload
+Common payload: `{"epoch", "model", "optim", "args", ...}`. Finetuning checkpoints add a `classifier` state_dict and `val_auc`/`val_acc`; pretraining checkpoints add linear-probe metadata (`best_auc`, `best_acc`, `probe_auc`, `probe_acc`).
 
-```python
-{
-    "epoch": int,
-    "model": state_dict,
-    "optim": optimizer_state,
-    "args": dict,
-    ...
-}
-```
-
-- supervised / stage3 variants add a `classifier` state_dict.
-- supcon variants add linear-probe metadata such as `best_auc`, `best_acc`, `probe_auc`, `probe_acc`.
-- stage3 variants also store `val_auc`, `val_acc`.
-
-### Test result JSON format
-
-`train_stage2_multimodal_supervised.py`:
+`test_result.json` (finetuning) reports per-selection metrics:
 
 ```json
 {
-  "test_loss": 0.0,
-  "test_acc": 0.0,
-  "test_auc": 0.0,
-  "test_f1": 0.0
-}
-```
-
-`train_stage2_multimodal_supcon.py`:
-
-```json
-{
-  "best_auc": {
-    "test_acc": 0.0,
-    "test_auc": 0.0,
-    "test_f1": 0.0
-  },
-  "best_acc": {
-    "test_acc": 0.0,
-    "test_auc": 0.0,
-    "test_f1": 0.0
-  }
-}
-```
-
-`train_stage3_finetune.py`:
-
-```json
-{
-  "best_auc": {
-    "test_loss": 0.0,
-    "test_acc": 0.0,
-    "test_auc": 0.0,
-    "test_bacc": 0.0,
-    "test_sen": 0.0,
-    "test_spe": 0.0,
-    "test_f1": 0.0,
-    "best_epoch": 0
-  },
-  "best_acc": {
-    "test_loss": 0.0,
-    "test_acc": 0.0,
-    "test_auc": 0.0,
-    "test_bacc": 0.0,
-    "test_sen": 0.0,
-    "test_spe": 0.0,
-    "test_f1": 0.0,
-    "best_epoch": 0
-  }
+  "best_auc": {"test_loss": 0.0, "test_acc": 0.0, "test_auc": 0.0,
+               "test_bacc": 0.0, "test_sen": 0.0, "test_spe": 0.0, "test_f1": 0.0, "best_epoch": 0},
+  "best_acc": {"...": 0.0}
 }
 ```

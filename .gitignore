@@ -21,19 +21,27 @@ logs/
 *.nii
 *.nii.gz
 
-# --- scripts/: track ONLY the core pipeline scripts ---
+# --- Documents (thesis, papers — keep out of repo) ---
+*.docx
+*.doc
+*.pdf
+
+# --- scripts/: track ONLY the core pipeline + comparison-baseline scripts ---
 scripts/*
-!scripts/train_stage2_multimodal.py
-!scripts/train_stage2_multimodal_supervised.py
-!scripts/train_stage2_multimodal_supcon.py
-!scripts/train_stage3_finetune.py
-!scripts/analysis
-scripts/analysis/*
-!scripts/analysis/visualize.py
-!scripts/analysis/evaluate_representation.py
+!scripts/pretrain.py
+!scripts/finetune.py
+!scripts/visualize.py
+!scripts/evaluate.py
+!scripts/train_fusion_baselines.py
+!scripts/posthoc_fusion_baselines.py
 
 # --- adclip/: experimental / unused modules (kept on disk, out of repo) ---
+#     (fusion backbone + the 3 comparison baselines ARE tracked; fusion_mae/heads are not)
 adclip/models/fusion_*.py
+!adclip/models/fusion_backbone.py
+!adclip/models/fusion_mmformer.py
+!adclip/models/fusion_shaspec.py
+!adclip/models/fusion_flexmoe.py
 adclip/models/disentangle_*.py
 adclip/models/multimodal_disentangle.py
 adclip/models/pretrain_stage1.py

@@ -1,4 +1,4 @@
-# scripts/train_stage3_finetune.py
+# scripts/finetune.py
 # -*- coding: utf-8 -*-
 """
 Stage 3: Downstream Classification Finetuning
@@ -18,7 +18,7 @@ Stage 3: Downstream Classification Finetuning
   full      : backbone 전체 unfreeze (full finetune, 과적합 주의)
 
 사용법:
-  python train_stage3_finetune.py \\
+  python finetune.py \\
     --train-csv train_baseline.csv --val-csv val_baseline.csv \\
     --stage2-ckpt outputs_stage2/best_stage2.pt \\
     --classifier-mode mae_encoder \\

@@ -1,36 +1,34 @@
-# scripts/train_stage2_multimodal_supervised.py
+# scripts/pretrain.py
 # -*- coding: utf-8 -*-
 """
-Stage 2 Supervised Multimodal Training
-=======================================
+Stage 2 Supervised Contrastive Multimodal Training
+====================================================
 
-SSL(contrastive + reconstruction) + Classification을 동시에 학습.
-기존 train_stage2_multimodal.py(SSL 전용)에 classification branch를 추가한 버전.
+SSL(contrastive + reconstruction) + Supervised Contrastive Learning.
+마지막 hook layer에서 disease label 기반 supervised contrastive loss를 사용하여
+동일 질환 클래스의 cross-modal representation을 가깝게 학습한다.
 
-Classifier position:
-  - encoder_cls:  encoder 12층 CLS token (B,3,D) → VarLenTransformerClassifier → logits
-                  (projection 이전의 풍부한 768-dim 표현을 사용, classification과 contrastive가
-                   서로 다른 space에서 최적화되므로 gradient 충돌 최소화)
-  - mae_encoder:  CLS token → MAE encoder(unmasked) → valid-modality mean pool → MLP → logits
-                  (MAE encoder의 cross-modal attention을 거친 융합 표현 사용,
-                   masking이 자연스러운 regularizer 역할)
+모든 hook layer: asymmetric InfoNCE (subject-level alignment)
+마지막 hook layer: + SupCon (label-level clustering) 추가
 
-총 Loss = contrastive_loss + recon_weight * recon_loss + cls_weight * cls_loss
+Total Loss = contrastive_total + supcon_weight * supcon_loss + recon_weight * recon_loss
+  contrastive_total = Σ contrastive_weights[i] * InfoNCE[i]   (전체 hook layers)
+  supcon_loss = SupCon(last_hook_layer)                        (마지막 layer만)
 
 Loss weighting 전략 (--loss-weighting):
-  fixed   : (기본) --recon-weight, --cls-weight 값을 고정 사용.
-  kendall : Kendall et al. (CVPR 2018) homoscedastic uncertainty.
-            L = Σ [ exp(-s_i) * L_i + s_i ],  s_i = log(σ²_i) learnable.
-            regularizer(s_i)가 내장되어 특정 loss 무시 방지.
-  softplus: weight_i = softplus(λ_i), L = Σ weight_i * L_i + μ * Σ(1/weight_i).
-            양수 제약 + inverse regularizer로 collapse 방지.
+  fixed   : contrastive_total + recon_weight * r_loss
+  kendall : Kendall uncertainty weighting (2 tasks: contrastive_total, recon)
+  softplus: Softplus weighting (2 tasks)
+
+Validation: Linear probe (LogisticRegression)로 representation 품질 모니터링.
+  → Early stopping 기준으로 사용.
 
 Usage:
-  python train_stage2_multimodal_supervised.py \\
+  python pretrain.py \\
     --csv train.csv --val-csv val.csv \\
-    --classifier-position encoder_cls --cls-weight 1.0 \\
     --snp-pt-path snp.pt --snp-lstm-ckpt lstm.pt \\
     --snp-dnabert-dir dnabert/ --snp-dnabert-config dnabert_config/ \\
+    --hook-layers 6 9 12 --contrastive-weights 0.3 0.5 1.0 \\
     ...
 """
 
@@ -42,10 +40,12 @@ import argparse
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, SubsetRandomSampler
 from torch.utils.tensorboard import SummaryWriter
 from torch.cuda.amp import autocast, GradScaler
 from sklearn.metrics import accuracy_score, roc_auc_score, f1_score
+from sklearn.linear_model import LogisticRegression
 
 from transformers import AutoTokenizer
 
@@ -64,7 +64,6 @@ from adclip.models.encoders import (
 )
 from adclip.models.latent_mae import LatentMAE
 from adclip.models.multimodal import MultiModalStage2Model
-from adclip.models.heads import VarLenTransformerClassifier
 from adclip.models.checkpoints import load_pretrained
 from adclip.utils.lora import (
     replace_linear_with_lora,
@@ -72,7 +71,93 @@ from adclip.utils.lora import (
     freeze_all_params,
 )
 from adclip.train.stage2_trainer import Stage2Trainer, dimwise_recon_loss
-from adclip.utils.losses import asymmetric_info_nce_loss
+from adclip.utils.losses import asymmetric_info_nce_loss, modality_identity_supcon_loss
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Supervised Contrastive Loss (Khosla et al. 2020)
+# ═══════════════════════════════════════════════════════════════════
+
+def supervised_contrastive_loss(
+    z_a: torch.Tensor,
+    z_b: torch.Tensor,
+    valid_a: torch.Tensor,
+    valid_b: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: float = 0.07,
+    z_c: torch.Tensor = None,
+    valid_c: torch.Tensor = None,
+) -> torch.Tensor:
+    """
+    Cross-modal Supervised Contrastive Loss.
+
+    모든 valid modality feature를 모아 하나의 SupCon batch로 구성.
+    Positive: 동일 disease label을 가진 다른 샘플 (cross-modal 포함)
+    Negative: 다른 disease label을 가진 샘플
+
+    Args:
+        z_a, z_b: (B, D) projected features for modality A, B
+        valid_a, valid_b: (B,) bool — True if modality present
+        labels: (B,) integer labels
+        temperature: scaling factor
+        z_c, valid_c: optional third modality (SNP)
+
+    Returns:
+        scalar loss (gradient-friendly 0.0 if insufficient samples)
+    """
+    feats_list = []
+    labels_list = []
+
+    if valid_a.any():
+        feats_list.append(z_a[valid_a])
+        labels_list.append(labels[valid_a])
+    if valid_b.any():
+        feats_list.append(z_b[valid_b])
+        labels_list.append(labels[valid_b])
+    if z_c is not None and valid_c is not None and valid_c.any():
+        feats_list.append(z_c[valid_c])
+        labels_list.append(labels[valid_c])
+
+    if not feats_list:
+        return (z_a.sum() + z_b.sum()) * 0.0
+
+    features = torch.cat(feats_list, dim=0)   # (N, D)
+    all_labels = torch.cat(labels_list, dim=0)  # (N,)
+    N = features.size(0)
+
+    if N < 2:
+        return features.sum() * 0.0
+
+    # L2 normalize
+    features = F.normalize(features, dim=-1)
+
+    # Cosine similarity matrix
+    sim = (features @ features.t()) / temperature  # (N, N)
+
+    # Positive mask: same label, excluding self
+    label_eq = (all_labels.unsqueeze(0) == all_labels.unsqueeze(1)).float()  # (N, N)
+    self_mask = torch.eye(N, device=features.device)
+    positives = label_eq * (1.0 - self_mask)
+
+    # Numerical stability
+    logits_max, _ = sim.max(dim=1, keepdim=True)
+    logits = sim - logits_max.detach()
+
+    # Denominator: all except self
+    exp_logits = torch.exp(logits) * (1.0 - self_mask)
+    log_prob = logits - torch.log(exp_logits.sum(dim=1, keepdim=True) + 1e-8)
+
+    # Mean of log-likelihood over positive pairs
+    n_pos = positives.sum(dim=1)  # (N,)
+    has_pos = (n_pos > 0)
+
+    if not has_pos.any():
+        return features.sum() * 0.0
+
+    mean_log_prob = (positives * log_prob).sum(dim=1) / n_pos.clamp(min=1)
+    loss = -mean_log_prob[has_pos].mean()
+
+    return loss
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -80,22 +165,13 @@ from adclip.utils.losses import asymmetric_info_nce_loss
 # ═══════════════════════════════════════════════════════════════════
 
 class KendallLossWeighter(nn.Module):
-    """
-    Kendall et al. (CVPR 2018) homoscedastic uncertainty weighting.
-    각 task에 log-variance s_i를 학습:  L = Σ [ exp(-s_i) * L_i + s_i ]
-    s_i → +∞ 이면 weight ↓ 이지만 regularizer s_i가 ↑ 하므로 완전 무시 불가.
-    """
+    """Kendall et al. (CVPR 2018) homoscedastic uncertainty weighting."""
 
-    def __init__(self, n_tasks: int = 3):
+    def __init__(self, n_tasks: int = 2):
         super().__init__()
-        # s = log(σ²), 초기값 0 → weight = exp(0) = 1, reg = 0
         self.log_var = nn.Parameter(torch.zeros(n_tasks))
 
     def forward(self, *losses: torch.Tensor) -> tuple:
-        """
-        반환: (total_loss, weights_tuple)
-          weights_tuple: 각 task의 실효 weight (exp(-s_i)) — 로깅용
-        """
         total = torch.tensor(0.0, device=self.log_var.device)
         weights = []
         for i, loss_i in enumerate(losses):
@@ -106,14 +182,10 @@ class KendallLossWeighter(nn.Module):
 
 
 class SoftplusLossWeighter(nn.Module):
-    """
-    Softplus learnable weight: weight_i = softplus(λ_i).
-    Inverse regularizer μ * Σ(1/weight_i) 로 weight collapse 방지.
-    """
+    """Softplus learnable weight with inverse regularizer."""
 
-    def __init__(self, n_tasks: int = 3, reg_coeff: float = 0.01):
+    def __init__(self, n_tasks: int = 2, reg_coeff: float = 0.01):
         super().__init__()
-        # 초기 softplus(0) ≈ 0.693 → weight ≈ 0.7
         self.raw = nn.Parameter(torch.zeros(n_tasks))
         self.reg_coeff = reg_coeff
 
@@ -122,7 +194,7 @@ class SoftplusLossWeighter(nn.Module):
         reg = torch.tensor(0.0, device=self.raw.device)
         weights = []
         for i, loss_i in enumerate(losses):
-            w = nn.functional.softplus(self.raw[i])
+            w = F.softplus(self.raw[i])
             total = total + w * loss_i
             reg = reg + 1.0 / (w + 1e-8)
             weights.append(w.item())
@@ -131,37 +203,17 @@ class SoftplusLossWeighter(nn.Module):
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Classifier Head (Option B 전용 MLP)
-# ═══════════════════════════════════════════════════════════════════
-
-class MLPClassifier(nn.Module):
-    """mae_encoder position용 2-layer MLP classifier."""
-
-    def __init__(self, in_dim: int, hidden_dim: int, num_classes: int, drop: float = 0.1):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(drop),
-            nn.Linear(hidden_dim, num_classes),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
-
-
-# ═══════════════════════════════════════════════════════════════════
 # Decomposed Forward
 # ═══════════════════════════════════════════════════════════════════
 
-def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_mask=None):
+def supcon_forward(model, batch, input_mask=None, recon_branch="cls", patch_mask=None):
     """
     MultiModalStage2Model의 forward를 분해하여 cls_tokens를 항상 반환.
 
     반환:
       feats       : contrastive projection features dict
-      cls_tokens  : (B, 3, D)  — 항상 반환 (분류에 사용)
-      recon_tokens: (B, M, D)  — reconstruction target (cls: M=3, patch/slice: M=T)
+      cls_tokens  : (B, 3, D) — 항상 반환
+      recon_tokens: (B, M, D) — reconstruction target
       mae_pred    : (B, M, D) | None — MAE 복원 출력
     """
     return_slices = (recon_branch == "slice")
@@ -188,10 +240,9 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
     cls_list = [t1_out.cls_feats[idx_last], pet_out.cls_feats[idx_last]]
     if model.use_snp:
         cls_list.append(snp_out.cls_feats[idx_last])
-    cls_tokens = torch.stack(cls_list, dim=1)  # (B, 2or3, D)
+    cls_tokens = torch.stack(cls_list, dim=1)
 
     # ── MAE reconstruction ──
-    # mask가 모두 None이면 MAE 건너뜀 (evaluate 시 clean feature만 필요)
     if model.latent_mae is None or (input_mask is None and patch_mask is None):
         return feats, cls_tokens, cls_tokens, None
 
@@ -232,55 +283,15 @@ def supervised_forward(model, batch, input_mask=None, recon_branch="cls", patch_
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Classification Helpers
-# ═══════════════════════════════════════════════════════════════════
-
-def classify_encoder_cls(classifier, cls_tokens, batch, use_snp=True):
-    """Option A: encoder CLS (B, M, D) → VarLenTransformerClassifier → logits."""
-    missing_list = [batch["missing_t1"], batch["missing_pet"]]
-    if use_snp:
-        missing_list.append(batch["missing_snp"])
-    valid_mask = ~torch.stack(missing_list, dim=1)
-    return classifier(cls_tokens, valid_mask)
-
-
-def classify_mae_encoder(classifier, cls_tokens, mae, batch, use_snp=True):
-    """Option B: CLS → MAE encoder (unmasked) → valid-modality mean pool → MLP → logits."""
-    B, M, D = cls_tokens.shape
-    device = cls_tokens.device
-
-    mod_ids = torch.arange(M, device=device).unsqueeze(0).expand(B, M)
-    x = cls_tokens + mae.mod_embed(mod_ids)
-
-    missing_list = [batch["missing_t1"], batch["missing_pet"]]
-    if use_snp:
-        missing_list.append(batch["missing_snp"])
-    real_missing = torch.stack(missing_list, dim=1).unsqueeze(-1).expand(B, M, D)
-    x = torch.where(real_missing, mae.mask_embed.expand(B, M, D), x)
-
-    enc_hidden = mae.encoder(x)
-
-    valid_float = (~torch.stack(
-        [batch["missing_t1"], batch["missing_pet"]] + ([batch["missing_snp"]] if use_snp else []),
-        dim=1,
-    )).float().unsqueeze(-1)
-    denom = valid_float.sum(dim=1).clamp(min=1e-6)
-    feat = (enc_hidden * valid_float).sum(dim=1) / denom
-
-    return classifier(feat)
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Evaluation
+# Linear Probe Evaluation
 # ═══════════════════════════════════════════════════════════════════
 
 @torch.no_grad()
-def evaluate(model, classifier, cls_position, loader, criterion, device, amp):
-    """분류 성능 평가. masking 없이 clean feature로 classification."""
+def extract_features(model, loader, device, amp, hook_layers):
+    """Extract pooled CLS features (768-dim) and labels from a loader."""
     model.eval()
-    classifier.eval()
-    total_loss = 0.0
-    all_probs, all_labels = [], []
+    all_feats = []
+    all_labels = []
 
     for batch in loader:
         for k, v in batch.items():
@@ -288,36 +299,51 @@ def evaluate(model, classifier, cls_position, loader, criterion, device, amp):
                 batch[k] = v.to(device)
 
         with autocast(enabled=amp):
-            # masking 없이 forward (clean features for classification)
-            feats, cls_tokens, _, _ = supervised_forward(model, batch)
+            _, cls_tokens, _, _ = supcon_forward(model, batch)
 
-            if cls_position == "encoder_cls":
-                logits = classify_encoder_cls(classifier, cls_tokens, batch, use_snp=model.use_snp)
-            else:
-                logits = classify_mae_encoder(classifier, cls_tokens, model.latent_mae, batch, use_snp=model.use_snp)
+        # Pool valid modalities from last hook layer CLS tokens
+        missing_list = [batch["missing_t1"], batch["missing_pet"]]
+        if model.use_snp:
+            missing_list.append(batch["missing_snp"])
+        valid = ~torch.stack(missing_list, dim=1)
+        valid_f = valid.float().unsqueeze(-1)
+        pooled = (cls_tokens * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1e-6)  # (B, 768)
 
-            y = batch["label"].float().unsqueeze(1)
-            loss = criterion(logits, y)
+        all_feats.append(pooled.cpu().float().numpy())
+        all_labels.append(batch["label"].cpu().numpy())
 
-        total_loss += loss.item()
-        probs = torch.sigmoid(logits).cpu().numpy().ravel()
-        labels = batch["label"].cpu().numpy().ravel()
-        all_probs.append(probs)
-        all_labels.append(labels)
+    return np.concatenate(all_feats), np.concatenate(all_labels)
 
-    all_probs = np.concatenate(all_probs)
-    all_labels = np.concatenate(all_labels)
-    preds = (all_probs >= 0.5).astype(int)
 
-    avg_loss = total_loss / max(1, len(loader))
-    acc = accuracy_score(all_labels, preds)
+def evaluate_linear_probe(model, train_loader, val_loader, device, amp, hook_layers):
+    """
+    Train linear probe on train features, evaluate on val features.
+    Returns: (val_acc, val_auc, val_f1)
+    """
+    train_X, train_y = extract_features(model, train_loader, device, amp, hook_layers)
+    val_X, val_y = extract_features(model, val_loader, device, amp, hook_layers)
+
+    # Logistic Regression
+    clf = LogisticRegression(max_iter=1000, C=1.0, solver="lbfgs")
     try:
-        auc = roc_auc_score(all_labels, all_probs)
+        clf.fit(train_X, train_y)
+    except Exception:
+        return 0.0, 0.0, 0.0
+
+    val_pred = clf.predict(val_X)
+    try:
+        val_prob = clf.predict_proba(val_X)[:, 1]
+    except Exception:
+        val_prob = val_pred.astype(float)
+
+    acc = accuracy_score(val_y, val_pred)
+    try:
+        auc = roc_auc_score(val_y, val_prob)
     except ValueError:
         auc = 0.0
-    f1 = f1_score(all_labels, preds, zero_division=0)
+    f1 = f1_score(val_y, val_pred, zero_division=0)
 
-    return avg_loss, acc, auc, f1
+    return acc, auc, f1
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -326,7 +352,7 @@ def evaluate(model, classifier, cls_position, loader, criterion, device, amp):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        "Stage2 Supervised Multimodal Training",
+        "Stage2 SupCon Multimodal Training",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
@@ -360,8 +386,8 @@ def parse_args():
     g.add_argument("--device", type=str, default="cuda")
     g.add_argument("--gpu", type=int, default=0)
     g.add_argument("--amp", action="store_true")
-    g.add_argument("--out-dir", type=str, default="./outputs_stage2_sup")
-    g.add_argument("--log-dir", type=str, default="./runs_stage2_sup")
+    g.add_argument("--out-dir", type=str, default="./outputs_stage2_supcon")
+    g.add_argument("--log-dir", type=str, default="./runs_stage2_supcon")
 
     # ================================================================
     # [3] 학습
@@ -373,11 +399,13 @@ def parse_args():
     g.add_argument("--grad-clip", type=float, default=1.0)
 
     # ================================================================
-    # [4] 모델/SSL (stage2 동일)
+    # [4] 모델/SSL
     # ================================================================
     g = p.add_argument_group("Model / SSL")
     g.add_argument("--hook-layers", type=int, nargs="+", default=[6, 9, 12])
     g.add_argument("--temperature", type=float, default=0.07)
+    g.add_argument("--supcon-temperature", type=float, default=None,
+                   help="SupCon 전용 temperature. 미지정 시 --temperature 사용")
     g.add_argument("--proj-dim", type=int, default=256)
     g.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (ViT hidden size)")
@@ -388,6 +416,27 @@ def parse_args():
     g.add_argument("--mae-dec-depth", type=int, default=None,
                    help="LatentMAE decoder depth. 미지정 시 --mae-depth 사용")
     g.add_argument("--mae-heads", type=int, default=8, help="LatentMAE attention heads")
+    g.add_argument("--mae-type", type=str, default="latent", choices=["latent", "crossmodal"],
+                   help="latent: LatentMAE (shared enc+dec). "
+                        "crossmodal: CrossModalPatchMAE (shared enc + split dec + warmup masking).")
+    g.add_argument("--mae-dec-heads", type=int, default=None,
+                   help="CrossModalPatchMAE decoder heads (미지정 시 mae-heads)")
+    g.add_argument("--mae-dec-mlp-ratio", type=float, default=None,
+                   help="CrossModalPatchMAE decoder FFN ratio")
+    g.add_argument("--shared-decoder", action="store_true",
+                   help="CrossModalPatchMAE: T1/PET 동일 decoder (ablation)")
+    g.add_argument("--mae-dec-pos-embed", action="store_true",
+                   help="CrossModalPatchMAE: decoder 입력 전 sin/cos positional embedding 재주입. "
+                        "기본 False(기존 0504 동작 유지). True로 켜면 vanilla MAE(He et al. 2022) 방식으로 "
+                        "masked 위치에 명시적 위치 신호 제공.")
+    # ── Decoder design ablation (A/B/C) ──
+    g.add_argument("--decoder-context", type=str, default="own", choices=["own", "full"],
+                   help="own=각 decoder가 자기 modality subsequence만 (A). "
+                        "full=decoder가 전체 encoded 시퀀스를 봄 (B/C, MultiMAE/CAV-MAE style).")
+    g.add_argument("--decoder-arch", type=str, default="split", choices=["split", "joint"],
+                   help="split=T1/PET 별도 decoder (A/B). joint=단일 decoder + per-modality head (C).")
+    g.add_argument("--dec-mod-embed", action="store_true",
+                   help="decoder 입력에 modality embedding 재주입 (B/C 권장).")
 
     # latent-MAE / masking
     g.add_argument("--latent-mask-ratio", type=float, default=0.3)
@@ -399,15 +448,26 @@ def parse_args():
     g.add_argument("--lora-alpha", type=int, default=64)
     g.add_argument("--lora-dropout", type=float, default=0.1)
     g.add_argument("--lora-target", type=str, default="hook", choices=["hook", "all"],
-                   help="LoRA 삽입 범위: 'hook'=hook-layers만 (기본), 'all'=전체 12개 블록")
+                   help="LoRA 삽입 범위: 'hook'=hook-layers만, 'all'=전체 블록")
     g.add_argument("--freeze-encoder", type=str, nargs="+", default=[],
                    choices=["t1", "pet", "snp"])
     g.add_argument("--snp-contrastive", action="store_true")
 
     g.add_argument("--contrastive-weights", type=float, nargs="+", default=[0.01, 0.05, 0.1])
+    g.add_argument("--inter-modal-cl-weight", type=float, default=0.0,
+                   help="Inter-modal consistency CL (same modality → positive). "
+                        "SupCon with modality identity as label. Applied per hook layer. "
+                        "0 = disabled (default).")
+    g.add_argument("--inter-modal-cl-temperature", type=float, default=0.07,
+                   help="Temperature for inter-modal consistency CL (default: 0.07).")
+    g.add_argument("--supcon-weight", type=float, default=1.0,
+                   help="SupCon loss 가중치. 마지막 hook layer에서 적용")
+    g.add_argument("--supcon-mode", type=str, default="add", choices=["add", "replace"],
+                   help="add: 마지막 layer InfoNCE + SupCon 동시 적용. "
+                        "replace: 마지막 layer SupCon만 (InfoNCE 제거)")
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
-                   help="LatentMAE를 생성하지 않고 contrastive + classification만 사용")
+                   help="LatentMAE를 생성하지 않고 contrastive + SupCon만 사용")
     g.add_argument("--detach-recon-target", action="store_true",
                    help="LatentMAE / CrossModalPatchMAE에서 reconstruction target에 stop-gradient 적용. "
                         "encoder gradient는 decoder input 경로로 유지되며, representation collapse 방지. "
@@ -458,32 +518,9 @@ def parse_args():
     g.add_argument("--snp-freeze-bert", action="store_true")
 
     # ================================================================
-    # [6] Supervised Classification
+    # [6] Loss Weighting
     # ================================================================
-    g = p.add_argument_group("Classification")
-    g.add_argument(
-        "--classifier-position", type=str, default="encoder_cls",
-        choices=["encoder_cls", "mae_encoder"],
-        help=(
-            "encoder_cls: encoder 12층 CLS (B,3,D) → VarLenTransformerClassifier "
-            "(projection 이전 풍부한 표현, gradient 충돌 최소화). "
-            "mae_encoder: CLS → MAE encoder → mean pool → MLP "
-            "(cross-modal fusion 후 표현, masking이 regularizer 역할). "
-            "--no-recon과 mae_encoder는 호환되지 않음."
-        ),
-    )
-    g.add_argument("--cls-weight", type=float, default=1.0,
-                   help="classification loss 가중치")
-    g.add_argument("--num-classes", type=int, default=1, help="binary=1")
-    g.add_argument("--pos-weight", type=float, default=1.0,
-                   help="BCEWithLogitsLoss pos_weight (클래스 불균형 대응)")
-    g.add_argument("--cls-hidden-dim", type=int, default=256,
-                   help="MLP classifier hidden dim (mae_encoder 전용)")
-    g.add_argument("--cls-drop", type=float, default=0.1, help="classifier dropout")
-    g.add_argument("--cls-depth", type=int, default=2,
-                   help="VarLenTransformerClassifier depth (encoder_cls 전용)")
-    g.add_argument("--cls-heads", type=int, default=4,
-                   help="VarLenTransformerClassifier heads (encoder_cls 전용)")
+    g = p.add_argument_group("Loss Weighting")
     g.add_argument("--patience", type=int, default=10,
                    help="Early stopping patience (val-csv 미지정 시 비활성)")
     g.add_argument(
@@ -491,13 +528,15 @@ def parse_args():
         choices=["fixed", "kendall", "softplus"],
         help=(
             "loss weight 전략. "
-            "fixed: --recon-weight, --cls-weight 고정 사용. "
-            "kendall: Kendall (CVPR 2018) log-variance 기반 자동 학습, 고정 weight 무시. "
-            "softplus: softplus(λ) 기반 자동 학습 + inverse regularizer, 고정 weight 무시."
+            "fixed: contrastive_total + recon_weight * r_loss. "
+            "kendall: Kendall (CVPR 2018) 자동 학습 (2 tasks: contrastive, recon). "
+            "softplus: softplus 기반 자동 학습 (2 tasks)."
         ),
     )
     g.add_argument("--softplus-reg", type=float, default=0.01,
-                   help="softplus weighter의 inverse regularizer 계수 (softplus 전용)")
+                   help="softplus weighter의 inverse regularizer 계수")
+    g.add_argument("--pos-weight", type=float, default=1.0,
+                   help="SupCon label imbalance 보정 (현재 미사용, 향후 확장용)")
 
     # ================================================================
     # [7] Checkpoint / Visualization
@@ -507,7 +546,7 @@ def parse_args():
     g.add_argument("--resume", type=str, default=None,
                    help="이어 학습할 체크포인트 경로")
     g.add_argument("--vis-interval", type=int, default=10,
-                   help="SSL visualization 주기 (0이면 비활성화)")
+                   help="SSL visualization + linear probe 주기 (0이면 비활성화)")
     g.add_argument("--grad-ckp", action="store_true",
                    help="encoder gradient checkpointing (메모리 절약)")
 
@@ -519,17 +558,17 @@ def parse_args():
     args.t1_patch_size = tuple(args.t1_patch_size)
     args.pet_patch_size = tuple(args.pet_patch_size)
 
+    if args.supcon_temperature is None:
+        args.supcon_temperature = args.temperature
+
     if len(args.contrastive_weights) != len(args.hook_layers):
         raise ValueError(
             f"--contrastive-weights 길이({len(args.contrastive_weights)})가 "
             f"--hook-layers 길이({len(args.hook_layers)})와 다릅니다."
         )
 
-    if args.no_recon and args.classifier_position == "mae_encoder":
-        raise ValueError(
-            "--no-recon과 --classifier-position mae_encoder는 호환되지 않습니다. "
-            "mae_encoder 위치는 LatentMAE encoder가 필요합니다."
-        )
+    if len(args.hook_layers) < 1:
+        raise ValueError("--hook-layers에 최소 1개 layer가 필요합니다.")
 
     if not args.no_snp:
         for arg_name in ("snp_pt_path", "snp_lstm_ckpt", "snp_dnabert_dir", "snp_dnabert_config"):
@@ -567,7 +606,7 @@ def _log_config(logger, args):
     for k, v in cfg.items():
         if isinstance(v, tuple):
             cfg[k] = list(v)
-    lines = ["=" * 60, "  Stage2 Supervised Training Configuration", "=" * 60]
+    lines = ["=" * 60, "  Stage2 SupCon Training Configuration", "=" * 60]
     for k, v in sorted(cfg.items()):
         lines.append(f"  {k:<35s} = {v}")
     lines.append("=" * 60)
@@ -581,7 +620,7 @@ def _log_config(logger, args):
 def main():
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    logger = setup_logger(args.log_dir, name="stage2_sup")
+    logger = setup_logger(args.log_dir, name="stage2_supcon")
 
     seed_everything(args.seed)
     _log_config(logger, args)
@@ -601,8 +640,9 @@ def main():
         f"encoder={args.pet_encoder}"
     )
     logger.info(
-        f"Classifier | position={args.classifier_position}, cls_weight={args.cls_weight}, "
-        f"pos_weight={args.pos_weight}"
+        f"SupCon | last hook layer={args.hook_layers[-1]}, "
+        f"temperature={args.supcon_temperature}, "
+        f"supcon_weight={args.supcon_weight}"
     )
 
     # ─────────────────────────────────────────
@@ -639,18 +679,33 @@ def main():
         )
 
     train_ds = _make_dataset(args.csv)
+
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True,
+        train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True,
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
     )
 
-    # warmup 전용 loader: full-modal 샘플만
-    full_modal_indices = train_ds.get_imaging_full_indices() if args.no_snp else train_ds.get_full_modal_indices()
-    logger.info(
-        f"Full-modal samples: {len(full_modal_indices)}/{len(train_ds)} "
-        f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"
-    )
+    # warmup 전용 loader: CrossModalMAE/no-snp → T1+PET만, 그 외 → 전체 모달리티
+    if args.no_snp or args.mae_type == "crossmodal":
+        full_modal_indices = train_ds.get_imaging_full_indices()
+        logger.info(
+            f"Imaging-full samples (T1+PET): {len(full_modal_indices)}/{len(train_ds)} "
+            f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"
+        )
+    else:
+        full_modal_indices = train_ds.get_full_modal_indices()
+        logger.info(
+            f"Full-modal samples (T1+PET+SNP): {len(full_modal_indices)}/{len(train_ds)} "
+            f"({100 * len(full_modal_indices) / len(train_ds):.1f}%)"
+        )
     warmup_loader = DataLoader(
+        train_ds, batch_size=args.batch_size,
+        sampler=SubsetRandomSampler(full_modal_indices), drop_last=True,
+        num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
+    )
+
+    # linear probe용 loader (full-modal only, 순서 고정)
+    probe_train_loader = DataLoader(
         train_ds, batch_size=args.batch_size,
         sampler=SubsetRandomSampler(full_modal_indices),
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
@@ -673,7 +728,7 @@ def main():
         )
 
     # ─────────────────────────────────────────
-    # 모델 구성 (stage2와 동일)
+    # 모델 구성
     # ─────────────────────────────────────────
     if args.t1_encoder == "distanceloss3d":
         t1_enc = ImageEncoderDistanceLoss3D(
@@ -724,7 +779,7 @@ def main():
             num_genes=num_genes,
         )
 
-    # pretrained 로드 (biomedclip2d/dinov2_2d는 ctor에서 ckpt를 로드하므로 건너뜀)
+    # pretrained 로드
     if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
         load_pretrained(t1_enc, args.t1_ckpt, strict=False, key=None)
     if args.pet_encoder not in ("biomedclip2d", "dinov2_2d"):
@@ -742,13 +797,13 @@ def main():
     freeze_all_params(t1_enc)
     freeze_all_params(pet_enc)
 
-    # LoRA 삽입 대상 결정: hook-layers만 or 전체 블록
+    # LoRA 삽입 대상 결정
     if args.lora_target == "all":
         n_blocks = len(t1_enc.vit.blocks)
         lora_layers_1based = list(range(1, n_blocks + 1))
     else:
         lora_layers_1based = list(args.hook_layers)
-    lora_indices = [L - 1 for L in lora_layers_1based]  # 0-based
+    lora_indices = [L - 1 for L in lora_layers_1based]
     logger.info(f"LoRA target={args.lora_target} → 삽입 레이어(1-based): {lora_layers_1based}")
 
     for idx in lora_indices:
@@ -773,6 +828,7 @@ def main():
 
     latent_mae = None
     raw_pixel_mae = None
+    cross_modal_mae = None
     if not args.no_recon:
         if args.recon_branch == "raw":
             from adclip.models.raw_pixel_mae import RawPixelMAE
@@ -788,6 +844,30 @@ def main():
                 pet_patch_size=_get_2d_ps(pet_enc), in_chans=1,
             )
             logger.info("RawPixelMAE 생성 (raw pixel reconstruction)")
+        elif args.mae_type == "crossmodal":
+            from adclip.models.cross_modal_mae import CrossModalPatchMAE
+            num_mod = 2 if args.no_snp else 3
+            cross_modal_mae = CrossModalPatchMAE(
+                dim=args.embed_dim,
+                enc_depth=args.mae_enc_depth or args.mae_depth,
+                dec_depth=args.mae_dec_depth or args.mae_depth,
+                heads=args.mae_heads,
+                num_modalities=num_mod,
+                dec_heads=args.mae_dec_heads,
+                dec_mlp_ratio=args.mae_dec_mlp_ratio,
+                shared_decoder=args.shared_decoder,
+                use_dec_pos_embed=args.mae_dec_pos_embed,
+                decoder_context=args.decoder_context,
+                decoder_arch=args.decoder_arch,
+                dec_mod_embed=args.dec_mod_embed,
+            )
+            logger.info(
+                f"CrossModalPatchMAE 생성 | enc={args.mae_enc_depth or args.mae_depth}  "
+                f"dec={args.mae_dec_depth or args.mae_depth}  mod={num_mod}  "
+                f"dec_pos_embed={args.mae_dec_pos_embed}  "
+                f"context={args.decoder_context}  arch={args.decoder_arch}  "
+                f"dec_mod_embed={args.dec_mod_embed}"
+            )
         else:
             latent_mae = LatentMAE(
                 dim=args.embed_dim,
@@ -796,79 +876,66 @@ def main():
                 heads=args.mae_heads,
             )
     else:
-        logger.info("--no-recon 모드: LatentMAE 없이 contrastive + classification만 사용")
+        logger.info("--no-recon 모드: contrastive + SupCon만 사용")
 
     model = MultiModalStage2Model(
         t1_encoder=t1_enc, pet_encoder=pet_enc, snp_encoder=snp_enc,
         hook_layers=args.hook_layers, proj_dim=args.proj_dim,
         temperature=args.temperature, latent_mae=latent_mae,
         raw_pixel_mae=raw_pixel_mae,
+        cross_modal_mae=cross_modal_mae,
         snp_contrastive=args.snp_contrastive,
         detach_recon_target=args.detach_recon_target,
     ).to(device)
 
     # ─────────────────────────────────────────
-    # Classifier 생성
-    # ─────────────────────────────────────────
-    if args.classifier_position == "encoder_cls":
-        classifier = VarLenTransformerClassifier(
-            embed_dim=args.embed_dim, num_modalities=3, num_classes=args.num_classes,
-            depth=args.cls_depth, num_heads=args.cls_heads, drop=args.cls_drop,
-        ).to(device)
-    else:  # mae_encoder
-        classifier = MLPClassifier(
-            in_dim=args.embed_dim, hidden_dim=args.cls_hidden_dim,
-            num_classes=args.num_classes, drop=args.cls_drop,
-        ).to(device)
-
-    # ─────────────────────────────────────────
     # Loss Weighter
     # ─────────────────────────────────────────
-    n_loss_tasks = 2 if args.no_recon else 3  # contrastive, [recon], classification
-    if args.loss_weighting == "kendall":
+    use_recon = not args.no_recon
+    if use_recon:
+        n_loss_tasks = 2  # contrastive_total, recon
+    else:
+        n_loss_tasks = 0  # single loss → no weighter needed
+
+    if use_recon and args.loss_weighting == "kendall":
         loss_weighter = KendallLossWeighter(n_tasks=n_loss_tasks).to(device)
-        logger.info(f"Loss weighting: Kendall (log-variance, {n_loss_tasks} tasks) — 고정 weight 무시")
-    elif args.loss_weighting == "softplus":
+        logger.info(f"Loss weighting: Kendall ({n_loss_tasks} tasks)")
+    elif use_recon and args.loss_weighting == "softplus":
         loss_weighter = SoftplusLossWeighter(n_tasks=n_loss_tasks, reg_coeff=args.softplus_reg).to(device)
-        logger.info(
-            f"Loss weighting: Softplus (reg={args.softplus_reg}, {n_loss_tasks} tasks) — 고정 weight 무시"
-        )
+        logger.info(f"Loss weighting: Softplus (reg={args.softplus_reg}, {n_loss_tasks} tasks)")
     else:
         loss_weighter = None
-        logger.info(
-            f"Loss weighting: fixed (recon_weight={args.recon_weight}, cls_weight={args.cls_weight})"
-        )
+        if use_recon:
+            logger.info(f"Loss weighting: fixed (recon_weight={args.recon_weight})")
+        else:
+            logger.info("Loss weighting: not applicable (no-recon mode)")
 
     # ─────────────────────────────────────────
-    # Optimizer: LoRA + projection + MAE + classifier + weighter
+    # Optimizer
     # ─────────────────────────────────────────
     params = [p for p in model.parameters() if p.requires_grad]
-    params += list(classifier.parameters())
     if loss_weighter is not None:
         params += list(loss_weighter.parameters())
     n_model_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    n_cls_params = sum(p.numel() for p in classifier.parameters())
     n_weighter_params = sum(p.numel() for p in loss_weighter.parameters()) if loss_weighter else 0
     logger.info(
-        f"학습 파라미터 | model: {n_model_params:,}  classifier: {n_cls_params:,}  "
-        f"weighter: {n_weighter_params:,}  total: {n_model_params + n_cls_params + n_weighter_params:,}"
+        f"학습 파라미터 | model: {n_model_params:,}  "
+        f"weighter: {n_weighter_params:,}  total: {n_model_params + n_weighter_params:,}"
     )
 
     optim = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optim, T_max=args.epochs, eta_min=1e-6)
 
     # ─────────────────────────────────────────
-    # Loss / Logging
+    # Logging
     # ─────────────────────────────────────────
-    pos_weight = torch.tensor([args.pos_weight], device=device)
-    cls_criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     scaler = GradScaler(enabled=args.amp)
 
     tb_dir = os.path.join(args.log_dir, "tb")
     writer = SummaryWriter(log_dir=tb_dir)
     logger.info(f"TensorBoard → {tb_dir}")
 
-    # Stage2Trainer (mask 생성 유틸로만 사용)
+    # Stage2Trainer (mask 생성 + visualization 유틸)
     mask_helper = Stage2Trainer(
         logger=logger, device=device, amp=args.amp, grad_clip_norm=args.grad_clip,
         hook_layers=args.hook_layers, temperature=args.temperature,
@@ -880,7 +947,7 @@ def main():
         snp_contrastive=args.snp_contrastive,
         contrastive_weights=args.contrastive_weights,
         recon_weight=args.recon_weight,
-        use_recon=not args.no_recon,
+        use_recon=use_recon,
         vis_interval=args.vis_interval,
         writer=writer,
     )
@@ -890,15 +957,12 @@ def main():
     # Resume
     # ─────────────────────────────────────────
     start_epoch = 0
-    best_metric = -1.0  # val AUC 기준
     best_loss = float("inf")
     if args.resume:
         if not os.path.isfile(args.resume):
             raise FileNotFoundError(f"--resume 파일 없음: {args.resume}")
         ckpt = torch.load(args.resume, map_location="cpu")
         model.load_state_dict(ckpt["model"])
-        if "classifier" in ckpt:
-            classifier.load_state_dict(ckpt["classifier"])
         if "loss_weighter" in ckpt and loss_weighter is not None:
             loss_weighter.load_state_dict(ckpt["loss_weighter"])
         optim.load_state_dict(ckpt["optim"])
@@ -907,28 +971,28 @@ def main():
         if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         start_epoch = ckpt["epoch"] + 1
-        best_metric = ckpt.get("best_metric", -1.0)
+        best_auc = ckpt.get("best_auc", -1.0)
+        best_acc = ckpt.get("best_acc", -1.0)
         best_loss = ckpt.get("best_loss", float("inf"))
         patience_counter = ckpt.get("patience_counter", 0)
         logger.info(
             f"[resume] epoch {ckpt['epoch']} 로드 → start_epoch={start_epoch}, "
-            f"best_metric={best_metric:.4f}, best_loss={best_loss:.4f}"
+            f"best_auc={best_auc:.4f}, best_acc={best_acc:.4f}, best_loss={best_loss:.4f}"
         )
         del ckpt
         gc.collect()
         torch.cuda.empty_cache()
 
     def _build_ckpt(epoch, extra=None):
-        """checkpoint dict를 구성하는 헬퍼."""
         ckpt = {
             "epoch": epoch,
             "model": model.state_dict(),
-            "classifier": classifier.state_dict(),
             "optim": optim.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
             "best_loss": best_loss,
-            "best_metric": best_metric,
+            "best_auc": best_auc,
+            "best_acc": best_acc,
             "patience_counter": patience_counter,
             "global_step": global_step,
             "args": vars(args),
@@ -939,34 +1003,54 @@ def main():
             ckpt.update(extra)
         return ckpt
 
-    best_ckpt_path = os.path.join(args.out_dir, "best_stage2_sup.pt")
-    latest_ckpt_path = os.path.join(args.out_dir, "latest_stage2_sup.pt")
+    best_auc_ckpt_path = os.path.join(args.out_dir, "best_auc_stage2_supcon.pt")
+    best_acc_ckpt_path = os.path.join(args.out_dir, "best_acc_stage2_supcon.pt")
+    best_ckpt_path = os.path.join(args.out_dir, "best_loss_stage2_supcon.pt")
+    latest_ckpt_path = os.path.join(args.out_dir, "latest_stage2_supcon.pt")
     if not args.resume:
+        best_auc = -1.0
+        best_acc = -1.0
         patience_counter = 0
     global_step = start_epoch * len(train_loader)
 
-    use_recon = not args.no_recon
     recon_branch = args.recon_branch
     D = args.embed_dim
+
+    # Hook layer 구분
+    last_hook = args.hook_layers[-1]
+    logger.info(
+        f"SupCon mode={args.supcon_mode}  |  "
+        f"InfoNCE layers: {args.hook_layers if args.supcon_mode == 'add' else args.hook_layers[:-1]}  |  "
+        f"SupCon layer: {last_hook} (weight={args.supcon_weight})"
+    )
+
+    use_crossmodal_mae = (cross_modal_mae is not None)
 
     # ─────────────────────────────────────────
     # 학습 루프
     # ─────────────────────────────────────────
     for epoch in range(start_epoch, args.epochs):
         model.train()
-        classifier.train()
+
+        # CrossModalPatchMAE: warmup 동안 cross-modal attention 차단
+        if use_crossmodal_mae:
+            _cm = (epoch >= args.warmup_epochs)
+            if hasattr(model, 'cross_modal_mae') and model.cross_modal_mae is not None:
+                model.cross_modal_mae._cross_modal_flag = _cm
+            mask_helper.cross_modal = _cm
+            if epoch == args.warmup_epochs:
+                logger.info("★ Cross-modal attention 활성화 (warmup 종료)")
 
         current_loader = warmup_loader if epoch < args.warmup_epochs else train_loader
         n_steps = len(current_loader)
         phase = "warmup" if epoch < args.warmup_epochs else "train "
 
-        # patch mode용 토큰 수 (첫 배치에서 확정)
         _n_t1 = _n_pet = None
 
         total_loss = 0.0
         total_c_loss = 0.0
+        total_supcon_loss = 0.0
         total_r_loss = 0.0
-        total_cls_loss = 0.0
         processed_steps = 0
 
         for step, batch in enumerate(current_loader):
@@ -1016,42 +1100,99 @@ def main():
                             batch, recon_branch="raw",
                             t1_token_mask=t1_in, pet_token_mask=pet_in,
                         )
-                        recon_tokens = cls_tokens  # placeholder for cls classification
+                        recon_tokens = cls_tokens
                         mae_pred = None
+                    elif use_crossmodal_mae:
+                        # CrossModalPatchMAE: model.forward() 경유 (4-value return)
+                        _cm = getattr(mask_helper, "cross_modal", True)
+                        if recon_branch in ("patch", "slice"):
+                            feats, recon_tokens, mae_pred, loss_mask = model(
+                                batch, recon_branch=recon_branch,
+                                patch_mask=input_mask, cross_modal=_cm,
+                            )
+                        else:
+                            feats, recon_tokens, mae_pred, loss_mask = model(
+                                batch, input_mask=input_mask,
+                                recon_branch="cls", cross_modal=_cm,
+                            )
                     elif recon_branch in ("patch", "slice"):
-                        feats, cls_tokens, recon_tokens, mae_pred = supervised_forward(
+                        feats, cls_tokens, recon_tokens, mae_pred = supcon_forward(
                             model, batch, patch_mask=input_mask, recon_branch=recon_branch,
                         )
                     else:
-                        feats, cls_tokens, recon_tokens, mae_pred = supervised_forward(
+                        feats, cls_tokens, recon_tokens, mae_pred = supcon_forward(
                             model, batch, input_mask=input_mask, recon_branch="cls",
                         )
                 else:
-                    feats, cls_tokens, _, _ = supervised_forward(model, batch)
+                    feats, cls_tokens, _, _ = supcon_forward(model, batch)
 
                 # ── Contrastive loss ──
                 c_loss = torch.tensor(0.0, device=device)
+                supcon_loss_val = torch.tensor(0.0, device=device)
+                inter_modal_loss_val = torch.tensor(0.0, device=device)
                 valid_t1 = ~batch["missing_t1"]
                 valid_pet = ~batch["missing_pet"]
+                if args.snp_contrastive:
+                    _valid_snp_batch = ~batch["missing_snp"]
+                labels = batch["label"]
                 n_pairs = 3 if args.snp_contrastive else 1
+                use_inter_modal = (args.inter_modal_cl_weight > 0)
 
                 for layer_idx, L in enumerate(args.hook_layers):
                     w = args.contrastive_weights[layer_idx]
                     z_t1 = feats[f"t1_L{L}"]
                     z_pet = feats[f"pet_L{L}"]
-                    layer_c = asymmetric_info_nce_loss(
-                        z_t1, z_pet, valid_t1, valid_pet, temperature=args.temperature,
-                    )
-                    if args.snp_contrastive:
-                        valid_snp = ~batch["missing_snp"]
-                        z_snp = feats[f"snp_L{L}"]
-                        layer_c = layer_c + asymmetric_info_nce_loss(
-                            z_t1, z_snp, valid_t1, valid_snp, temperature=args.temperature,
+
+                    # ── InfoNCE (subject-level alignment) ──
+                    # replace 모드에서는 마지막 layer에 InfoNCE 생략
+                    skip_infonce = (L == last_hook and args.supcon_mode == "replace")
+                    if not skip_infonce:
+                        layer_c = asymmetric_info_nce_loss(
+                            z_t1, z_pet, valid_t1, valid_pet,
+                            temperature=args.temperature,
                         )
-                        layer_c = layer_c + asymmetric_info_nce_loss(
-                            z_pet, z_snp, valid_pet, valid_snp, temperature=args.temperature,
+                        if args.snp_contrastive:
+                            valid_snp = ~batch["missing_snp"]
+                            z_snp = feats[f"snp_L{L}"]
+                            layer_c = layer_c + asymmetric_info_nce_loss(
+                                z_t1, z_snp, valid_t1, valid_snp,
+                                temperature=args.temperature,
+                            )
+                            layer_c = layer_c + asymmetric_info_nce_loss(
+                                z_pet, z_snp, valid_pet, valid_snp,
+                                temperature=args.temperature,
+                            )
+                        c_loss = c_loss + w * (layer_c / n_pairs)
+
+                    # ── Inter-modal consistency CL (same modality → positive) ──
+                    if use_inter_modal:
+                        mod_feats = {"t1": (z_t1, valid_t1), "pet": (z_pet, valid_pet)}
+                        if args.snp_contrastive:
+                            mod_feats["snp"] = (feats[f"snp_L{L}"], _valid_snp_batch)
+                        layer_inter = modality_identity_supcon_loss(
+                            mod_feats,
+                            temperature=args.inter_modal_cl_temperature,
                         )
-                    c_loss = c_loss + w * (layer_c / n_pairs)
+                        inter_modal_loss_val = inter_modal_loss_val + args.inter_modal_cl_weight * layer_inter
+                        c_loss = c_loss + args.inter_modal_cl_weight * layer_inter
+
+                    # ── SupCon: 마지막 hook layer (label-level clustering) ──
+                    if L == last_hook:
+                        if args.snp_contrastive:
+                            valid_snp = ~batch["missing_snp"]
+                            z_snp = feats[f"snp_L{L}"]
+                            layer_supcon = supervised_contrastive_loss(
+                                z_t1, z_pet, valid_t1, valid_pet, labels,
+                                temperature=args.supcon_temperature,
+                                z_c=z_snp, valid_c=valid_snp,
+                            )
+                        else:
+                            layer_supcon = supervised_contrastive_loss(
+                                z_t1, z_pet, valid_t1, valid_pet, labels,
+                                temperature=args.supcon_temperature,
+                            )
+                        supcon_loss_val = args.supcon_weight * layer_supcon
+                        c_loss = c_loss + supcon_loss_val
 
                 # ── Reconstruction loss ──
                 if use_recon:
@@ -1065,33 +1206,18 @@ def main():
                 else:
                     r_loss = torch.tensor(0.0, device=device)
 
-                # ── Classification loss ──
-                if args.classifier_position == "encoder_cls":
-                    logits = classify_encoder_cls(classifier, cls_tokens, batch, use_snp=model.use_snp)
-                else:
-                    logits = classify_mae_encoder(
-                        classifier, cls_tokens, model.latent_mae, batch,
-                        use_snp=model.use_snp,
-                    )
-
-                y = batch["label"].float().unsqueeze(1).to(device)
-                cls_loss = cls_criterion(logits, y)
-
                 # ── Total loss ──
                 if loss_weighter is not None:
-                    if use_recon:
-                        loss, lw_vals = loss_weighter(c_loss, r_loss, cls_loss)
-                    else:
-                        loss, lw_vals = loss_weighter(c_loss, cls_loss)
+                    loss, lw_vals = loss_weighter(c_loss, r_loss)
                 else:
-                    loss = c_loss + args.recon_weight * r_loss + args.cls_weight * cls_loss
+                    loss = c_loss + args.recon_weight * r_loss
                     lw_vals = None
 
             # ── Backward ──
             optim.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(optim)
-            all_params = list(model.parameters()) + list(classifier.parameters())
+            all_params = list(model.parameters())
             if loss_weighter is not None:
                 all_params += list(loss_weighter.parameters())
             torch.nn.utils.clip_grad_norm_(all_params, args.grad_clip)
@@ -1099,50 +1225,43 @@ def main():
             scaler.update()
 
             c_val = c_loss.item()
+            sc_val = supcon_loss_val.item()
             r_val = r_loss.item()
-            cls_val = cls_loss.item()
             l_val = loss.item()
 
             if not torch.isfinite(loss):
                 logger.warning(
                     f"  NaN/Inf loss at E{epoch} step {step} "
-                    f"(c={c_val:.4f} r={r_val:.4f} cls={cls_val:.4f}) — skipped"
+                    f"(c={c_val:.4f} sc={sc_val:.4f} r={r_val:.4f}) — skipped"
                 )
                 optim.zero_grad(set_to_none=True)
                 continue
 
             total_loss += l_val
             total_c_loss += c_val
+            total_supcon_loss += sc_val
             total_r_loss += r_val
-            total_cls_loss += cls_val
             processed_steps += 1
 
             # ── TensorBoard (step) ──
             if writer is not None:
                 writer.add_scalar("step/loss", l_val, global_step)
                 writer.add_scalar("step/loss_c", c_val, global_step)
+                writer.add_scalar("step/loss_supcon", sc_val, global_step)
                 writer.add_scalar("step/loss_r", r_val, global_step)
-                writer.add_scalar("step/loss_cls", cls_val, global_step)
                 writer.add_scalar("step/mask_ratio", ratio, global_step)
                 if lw_vals is not None:
                     writer.add_scalar("step/lw_contrastive", lw_vals[0], global_step)
-                    if use_recon:
-                        writer.add_scalar("step/lw_recon", lw_vals[1], global_step)
-                        writer.add_scalar("step/lw_cls", lw_vals[2], global_step)
-                    else:
-                        writer.add_scalar("step/lw_cls", lw_vals[1], global_step)
+                    writer.add_scalar("step/lw_recon", lw_vals[1], global_step)
             global_step += 1
 
             if step % 20 == 0:
                 lw_str = ""
                 if lw_vals is not None:
-                    if use_recon:
-                        lw_str = f" | w=[{lw_vals[0]:.3f},{lw_vals[1]:.3f},{lw_vals[2]:.3f}]"
-                    else:
-                        lw_str = f" | w=[{lw_vals[0]:.3f},{lw_vals[1]:.3f}]"
+                    lw_str = f" | w=[{lw_vals[0]:.3f},{lw_vals[1]:.3f}]"
                 logger.info(
                     f"[{phase}] E{epoch:>3d} | {step:>4d}/{n_steps} | "
-                    f"loss {l_val:.4f}  c {c_val:.4f}  r {r_val:.4f}  cls {cls_val:.4f} | "
+                    f"loss {l_val:.4f}  c {c_val:.4f}  sc {sc_val:.4f}  r {r_val:.4f} | "
                     f"mask {ratio:.3f}{lw_str}"
                 )
 
@@ -1151,60 +1270,82 @@ def main():
         # ── Epoch 집계 ──
         avg_loss = total_loss / max(1, processed_steps)
         avg_c = total_c_loss / max(1, processed_steps)
+        avg_sc = total_supcon_loss / max(1, processed_steps)
         avg_r = total_r_loss / max(1, processed_steps)
-        avg_cls = total_cls_loss / max(1, processed_steps)
 
         if writer is not None:
             writer.add_scalar("epoch/loss", avg_loss, epoch)
             writer.add_scalar("epoch/loss_c", avg_c, epoch)
+            writer.add_scalar("epoch/loss_supcon", avg_sc, epoch)
             writer.add_scalar("epoch/loss_r", avg_r, epoch)
-            writer.add_scalar("epoch/loss_cls", avg_cls, epoch)
             writer.add_scalar("epoch/lr", optim.param_groups[0]["lr"], epoch)
 
         logger.info(
             f"{'─' * 60}\n"
             f"  Epoch {epoch:>3d}/{args.epochs}  "
-            f"avg_loss={avg_loss:.4f}  c={avg_c:.4f}  r={avg_r:.4f}  cls={avg_cls:.4f}\n"
+            f"avg_loss={avg_loss:.4f}  c={avg_c:.4f}  sc={avg_sc:.4f}  r={avg_r:.4f}\n"
             f"{'─' * 60}"
         )
 
-        # ── Validation ──
-        if val_loader is not None:
-            val_loss, val_acc, val_auc, val_f1 = evaluate(
-                model, classifier, args.classifier_position,
-                val_loader, cls_criterion, device, args.amp,
+        # ── Linear Probe Evaluation ──
+        do_eval = (
+            val_loader is not None
+            and args.vis_interval > 0
+            and (epoch % args.vis_interval == 0 or epoch == args.epochs - 1)
+        )
+        if do_eval:
+            probe_acc, probe_auc, probe_f1 = evaluate_linear_probe(
+                model, probe_train_loader, val_loader, device, args.amp, args.hook_layers,
             )
+            model.train()  # restore training mode
+
             if writer is not None:
-                writer.add_scalar("val/loss", val_loss, epoch)
-                writer.add_scalar("val/acc", val_acc, epoch)
-                writer.add_scalar("val/auc", val_auc, epoch)
-                writer.add_scalar("val/f1", val_f1, epoch)
+                writer.add_scalar("val/probe_acc", probe_acc, epoch)
+                writer.add_scalar("val/probe_auc", probe_auc, epoch)
+                writer.add_scalar("val/probe_f1", probe_f1, epoch)
 
             logger.info(
-                f"  [val] loss={val_loss:.4f}  acc={val_acc:.4f}  "
-                f"auc={val_auc:.4f}  f1={val_f1:.4f}"
+                f"  [probe] acc={probe_acc:.4f}  auc={probe_auc:.4f}  f1={probe_f1:.4f}"
             )
 
-            # best 기준: val AUC
-            if val_auc > best_metric:
-                best_metric = val_auc
-                patience_counter = 0
+            improved = False
+
+            # best AUC checkpoint
+            if probe_auc > best_auc:
+                best_auc = probe_auc
+                improved = True
                 torch.save(
-                    _build_ckpt(epoch, {"val_auc": val_auc, "val_acc": val_acc}),
-                    best_ckpt_path,
+                    _build_ckpt(epoch, {"probe_auc": probe_auc, "probe_acc": probe_acc}),
+                    best_auc_ckpt_path,
                 )
-                logger.info(f"  [best] val_auc={val_auc:.4f} → {best_ckpt_path}")
+                logger.info(f"  [best-auc] probe_auc={probe_auc:.4f} → {best_auc_ckpt_path}")
                 if writer is not None:
-                    writer.add_scalar("epoch/best_val_auc", best_metric, epoch)
+                    writer.add_scalar("epoch/best_probe_auc", best_auc, epoch)
+
+            # best ACC checkpoint
+            if probe_acc > best_acc:
+                best_acc = probe_acc
+                improved = True
+                torch.save(
+                    _build_ckpt(epoch, {"probe_auc": probe_auc, "probe_acc": probe_acc}),
+                    best_acc_ckpt_path,
+                )
+                logger.info(f"  [best-acc] probe_acc={probe_acc:.4f} → {best_acc_ckpt_path}")
+                if writer is not None:
+                    writer.add_scalar("epoch/best_probe_acc", best_acc, epoch)
+
+            # early stopping: AUC 기준
+            if improved:
+                patience_counter = 0
             else:
                 patience_counter += 1
                 if patience_counter >= args.patience:
                     logger.info(
                         f"  Early stopping at epoch {epoch} "
-                        f"(patience={args.patience}, best_auc={best_metric:.4f})"
+                        f"(patience={args.patience}, best_auc={best_auc:.4f}, best_acc={best_acc:.4f})"
                     )
                     break
-        else:
+        elif val_loader is None:
             # val 없으면 train loss 기준
             if avg_loss < best_loss:
                 best_loss = avg_loss
@@ -1214,14 +1355,14 @@ def main():
         # ── Interval checkpoint ──
         is_last = (epoch == args.epochs - 1)
         if args.checkpoint_interval > 0 and ((epoch + 1) % args.checkpoint_interval == 0 or is_last):
-            ckpt_path = os.path.join(args.out_dir, f"stage2_sup_epoch{epoch:03d}.pt")
+            ckpt_path = os.path.join(args.out_dir, f"stage2_supcon_epoch{epoch:03d}.pt")
             torch.save(_build_ckpt(epoch), ckpt_path)
             logger.info(f"  ckpt → {ckpt_path}")
 
         # ── Latest checkpoint (매 epoch 덮어쓰기) ──
         torch.save(_build_ckpt(epoch), latest_ckpt_path)
 
-        # ── SSL Visualization (Stage2Trainer 재사용) ──
+        # ── SSL Visualization ──
         if args.vis_interval > 0 and (epoch % args.vis_interval == 0 or is_last):
             mask_helper.visualize_epoch(model, current_loader, epoch, out_dir=args.out_dir)
 
@@ -1232,46 +1373,45 @@ def main():
     # ─────────────────────────────────────────
     # 마지막 checkpoint
     # ─────────────────────────────────────────
-    last_path = os.path.join(args.out_dir, "last_stage2_sup.pt")
+    last_path = os.path.join(args.out_dir, "last_stage2_supcon.pt")
     torch.save(_build_ckpt(epoch), last_path)
     logger.info(f"Last checkpoint → {last_path}")
 
     if val_loader is not None:
-        logger.info(f"Best val_auc={best_metric:.4f}")
+        logger.info(f"Best probe_auc={best_auc:.4f}  Best probe_acc={best_acc:.4f}")
 
     # ─────────────────────────────────────────
-    # Test set 평가
+    # Test set 평가 (linear probe)
     # ─────────────────────────────────────────
     if test_loader is not None:
-        if os.path.isfile(best_ckpt_path):
-            best_state = torch.load(best_ckpt_path, map_location=device)
+        results = {}
+
+        for ckpt_name, ckpt_path in [("best_auc", best_auc_ckpt_path), ("best_acc", best_acc_ckpt_path)]:
+            if not os.path.isfile(ckpt_path):
+                logger.info(f"Test: {ckpt_name} checkpoint 없음 — 건너뜀")
+                continue
+
+            best_state = torch.load(ckpt_path, map_location=device)
             model.load_state_dict(best_state["model"])
-            classifier.load_state_dict(best_state["classifier"])
-            logger.info(f"Test: best model (epoch={best_state.get('epoch', '?')}) 로드")
-        else:
-            logger.info("Test: best checkpoint 없음, 현재 모델 사용")
+            logger.info(f"Test [{ckpt_name}]: epoch={best_state.get('epoch', '?')} 로드")
 
-        test_loss, test_acc, test_auc, test_f1 = evaluate(
-            model, classifier, args.classifier_position,
-            test_loader, cls_criterion, device, args.amp,
-        )
-        logger.info(
-            f"[TEST] loss={test_loss:.4f}  acc={test_acc:.4f}  "
-            f"auc={test_auc:.4f}  f1={test_f1:.4f}"
-        )
-
-        result_path = os.path.join(args.out_dir, "test_result.json")
-        with open(result_path, "w") as f:
-            json.dump(
-                {
-                    "test_loss": test_loss,
-                    "test_acc": test_acc,
-                    "test_auc": test_auc,
-                    "test_f1": test_f1,
-                },
-                f, indent=2,
+            test_acc, test_auc, test_f1 = evaluate_linear_probe(
+                model, probe_train_loader, test_loader, device, args.amp, args.hook_layers,
             )
-        logger.info(f"Test 결과 → {result_path}")
+            logger.info(
+                f"[TEST-{ckpt_name}] acc={test_acc:.4f}  auc={test_auc:.4f}  f1={test_f1:.4f}"
+            )
+            results[ckpt_name] = {
+                "test_acc": test_acc,
+                "test_auc": test_auc,
+                "test_f1": test_f1,
+            }
+
+        if results:
+            result_path = os.path.join(args.out_dir, "test_result.json")
+            with open(result_path, "w") as f:
+                json.dump(results, f, indent=2)
+            logger.info(f"Test 결과 → {result_path}")
 
     writer.close()
 
