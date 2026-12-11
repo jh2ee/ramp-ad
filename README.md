@@ -24,7 +24,7 @@ Stage 1 (Pretraining, label-free)          Stage 2 (Downstream adaptation)
 └──────────────────────────────┘           └──────────────────────────────┘
 ```
 
-- **Stage 1 — Pretraining** ([`scripts/pretrain.py`](scripts/pretrain.py)): MRI–PET contrastive + masked latent prediction. Runs label-free (SSL) or with an optional label-aware Supervised Contrastive (SupCon) term.
+- **Stage 1 — Pretraining** ([`scripts/pretrain.py`](scripts/pretrain.py)): label-free MRI–PET contrastive + masked latent prediction.
 - **Stage 2 — Finetuning** ([`scripts/finetune.py`](scripts/finetune.py)): load the pretrained backbone and train an availability-aware fusion classifier. For pMCI/sMCI, initialize from the corresponding AD/CN model (`--init-ckpt`).
 
 ---
