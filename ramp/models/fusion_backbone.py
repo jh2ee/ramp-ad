@@ -4,19 +4,20 @@
 Multimodal Fusion Backbone
 ==========================
 
-Stage2 fusion 학습 시 init 에 쓰는 것과 **동일한** pretrained encoder
-(BioMedCLIP2D T1/PET + DNABERT-LSTM SNP) 를 그대로 재사용해서,
-mmFormer / ShaSpec / Flex-MoE 등 임의의 fusion head 에 per-modality
-토큰/CLS/validity 를 공급하는 공용 프론트엔드.
+Shared frontend that reuses the **same** pretrained encoders
+(BioMedCLIP2D T1/PET + DNABERT-LSTM SNP) used at init time for stage2 fusion
+training, feeding per-modality tokens/CLS/validity to any fusion head
+(mmFormer / ShaSpec / Flex-MoE, etc.).
 
-핵심 설계
---------
-* 인코더 구성/ckpt 로딩/LoRA 삽입 로직을 `train_stage2_fusion.py` 와 동일하게 재현.
-* `encode(batch)` 는 fusion head 가 필요로 하는 모든 표현을 한 dict 로 반환:
+Design
+------
+* Reproduces the encoder setup / ckpt loading / LoRA insertion logic exactly as
+  in `train_stage2_fusion.py`.
+* `encode(batch)` returns every representation a fusion head needs in one dict:
     t1_tokens  (B, N_t1, D)   t1_cls  (B, D)   valid_t1  (B,)
     pet_tokens (B, N_pet, D)  pet_cls (B, D)   valid_pet (B,)
     snp_tokens (B, G,    D)   snp_cls (B, D)   valid_snp (B,)
-* 모달리티 순서(index)는 항상 ["t1", "pet", "snp"] 로 고정.
+* Modality order (index) is always fixed to ["t1", "pet", "snp"].
 """
 
 from typing import Dict, List, Optional
@@ -43,7 +44,7 @@ NUM_MODALITIES: int = len(MODALITIES)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Encoder builders (train_stage2_fusion.py 와 동일 동작)
+# Encoder builders (same behavior as train_stage2_fusion.py)
 # ═══════════════════════════════════════════════════════════════════
 
 def build_image_encoder(kind, img_size, patch_size, ckpt_path, ckpt_which,
@@ -67,7 +68,7 @@ def build_image_encoder(kind, img_size, patch_size, ckpt_path, ckpt_which,
 
 
 def _lora_all_blocks(encoder, r, alpha, dropout):
-    """ViT 의 모든 block 에 LoRA 삽입 (stage2 와 동일)."""
+    """Insert LoRA into every ViT block (same as stage2)."""
     n_blocks = len(encoder.vit.blocks)
     for idx in range(n_blocks):
         replace_linear_with_lora(
@@ -78,8 +79,8 @@ def _lora_all_blocks(encoder, r, alpha, dropout):
 
 def build_backbone(args, num_genes: int, logger=None):
     """
-    args 로부터 t1/pet/snp 인코더를 구성하고 ckpt 로딩 + LoRA 삽입까지 수행.
-    `train_stage2_fusion.py` main() 의 인코더 구성 블록을 그대로 재현한다.
+    Build the t1/pet/snp encoders from args, including ckpt loading + LoRA insertion.
+    Reproduces the encoder setup block of `train_stage2_fusion.py` main() exactly.
 
     Returns: MultiModalBackbone
     """
@@ -99,7 +100,7 @@ def build_backbone(args, num_genes: int, logger=None):
         args.biomedclip_model_name, args.dinov2_model_name,
     )
 
-    # biomedclip2d/dinov2_2d 는 constructor 안에서 ckpt 로딩됨. 그 외만 명시 로드.
+    # biomedclip2d/dinov2_2d load ckpt inside their constructor; load others explicitly.
     if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
         load_pretrained(t1_enc, args.t1_ckpt, strict=False, key=None)
     if args.pet_encoder not in ("biomedclip2d", "dinov2_2d"):
@@ -108,7 +109,7 @@ def build_backbone(args, num_genes: int, logger=None):
     if args.grad_ckp:
         t1_enc.enable_grad_checkpointing()
         pet_enc.enable_grad_checkpointing()
-        _log("Gradient checkpointing 활성화")
+        _log("Gradient checkpointing enabled")
 
     frozen_encs = set(args.freeze_encoder)
     freeze_all_params(t1_enc)
@@ -116,14 +117,14 @@ def build_backbone(args, num_genes: int, logger=None):
 
     if "t1" not in frozen_encs:
         n = _lora_all_blocks(t1_enc, args.lora_r, args.lora_alpha, args.lora_dropout)
-        _log(f"T1 encoder LoRA 삽입 → {n} blocks (all)")
+        _log(f"T1 encoder LoRA inserted → {n} blocks (all)")
     else:
-        _log("T1 encoder 완전 freeze")
+        _log("T1 encoder fully frozen")
     if "pet" not in frozen_encs:
         n = _lora_all_blocks(pet_enc, args.lora_r, args.lora_alpha, args.lora_dropout)
-        _log(f"PET encoder LoRA 삽입 → {n} blocks (all)")
+        _log(f"PET encoder LoRA inserted → {n} blocks (all)")
     else:
-        _log("PET encoder 완전 freeze")
+        _log("PET encoder fully frozen")
 
     # ─── SNP encoder ─────────────────────────────────────────────────
     snp_enc = TextEncoderDNABERTLSTM(
@@ -146,10 +147,10 @@ def build_backbone(args, num_genes: int, logger=None):
             snp_enc.model, layers_1based=list(range(1, n_bert + 1)),
             r=args.lora_r, alpha=args.lora_alpha, dropout=args.lora_dropout,
         )
-        _log(f"SNP BERT LoRA 삽입 → {n_bert} blocks (all)")
+        _log(f"SNP BERT LoRA inserted → {n_bert} blocks (all)")
     else:
-        _log("SNP encoder BERT 완전 freeze (LoRA 미삽입)")
-    # LSTM / projection 은 항상 학습 가능하게 (stage2 와 동일)
+        _log("SNP encoder BERT fully frozen (no LoRA)")
+    # LSTM / projection always trainable (same as stage2)
     if "snp" not in frozen_encs:
         for name, p in snp_enc.named_parameters():
             if name.startswith("lstm.") or name.startswith("gene_proj") or name.startswith("concat_proj"):
@@ -182,9 +183,9 @@ class MultiModalBackbone(nn.Module):
         """
         Returns dict with per-modality tokens / CLS / validity.
 
-        tokens:  CLS 제외 patch/gene 토큰 (B, N, D)
-        cls:     마지막 hook layer CLS (B, D)
-        valid:   (B,) bool — True=모달리티 존재
+        tokens:  patch/gene tokens excluding CLS (B, N, D)
+        cls:     CLS from the last hook layer (B, D)
+        valid:   (B,) bool — True = modality present
         """
         t1_out = self.t1_encoder(batch["t1"], return_layers=[self.cls_layer])
         pet_out = self.pet_encoder(batch["pet"], return_layers=[self.cls_layer])

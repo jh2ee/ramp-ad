@@ -1,32 +1,33 @@
 # ramp/models/fusion_flexmoe.py
 # -*- coding: utf-8 -*-
 """
-Flex-MoE fusion head — 원문 충실 이식 (encoder 제외, fusion 모듈 파라미터 동일)
+Flex-MoE fusion head — faithful port of the original (excluding encoder; fusion module params identical)
 ==============================================================================
 
 Yun et al., "Flex-MoE: Modeling Arbitrary Modality Combination via the Flexible
 Mixture-of-Experts", NeurIPS 2024 (Spotlight). github.com/UNITES-Lab/flex-moe
-※ 원 논문이 바로 이 ADNI(알츠하이머) 멀티모달 세팅에서 검증됨.
+Note: the original paper was validated on this very ADNI (Alzheimer's) multimodal setting.
 
-원 구현은 FastMoE(`fmoe`, CUDA 커널 + 분산)에 의존하므로, 그 **수식/파라미터를 그대로**
-순수 PyTorch 로 포팅했다. 원문과 동일 요소:
+The original implementation depends on FastMoE (`fmoe`, CUDA kernels + distributed),
+so its **equations/parameters are ported as-is** to pure PyTorch. Elements matching the original:
 
-  * TransformerEncoderLayer : concat self-attention(Attention: q / kv) + 모달리티별 Sparse-MoE
-  * FMoETransformerMLP       : 토큰별 noisy top-k 라우팅 + per-expert FFN(d→d*hidden_times→d)
-  * AddtionalNoisyGate       : 단일 NoisyGate.
-        - expert_indices==0  → 완전모달(Generalized) : load/importance balance
-        - expert_indices>0   → 부분모달(Specialized)  : top-1 ↔ 조합 expert index CE
-                               + 나머지 expert(1:) balance                       (Eq.3,4)
+  * TransformerEncoderLayer : concat self-attention (Attention: q / kv) + per-modality Sparse-MoE
+  * FMoETransformerMLP       : per-token noisy top-k routing + per-expert FFN (d→d*hidden_times→d)
+  * AddtionalNoisyGate       : single NoisyGate.
+        - expert_indices==0  → full modality (Generalized) : load/importance balance
+        - expert_indices>0   → partial modality (Specialized) : top-1 ↔ combination expert index CE
+                               + balance over the remaining experts (1:)         (Eq.3,4)
   * Missing Modality Bank    : ((2^M)-1, M, num_patches, hidden) learnable         (Eq.2)
-  * pos_embed (1, num_patches*M, hidden), prediction MLP(hidden*M → n_labels)
+  * pos_embed (1, num_patches*M, hidden), prediction MLP (hidden*M → n_labels)
 
-기본 하이퍼파라미터(원문 main.py 그대로):
+Default hyperparameters (as in the original main.py):
   hidden_dim=128, num_patches=16, num_experts=16, top_k=4, num_heads=4,
   num_layers_fus=1, num_layers_pred=1, hidden_times=2, dropout=0.5,
   gate_loss_weight=1e-2
 
-encoder 는 프로젝트의 pretrained encoder 를 쓰므로, 각 모달 토큰(B,N,768) → (B,num_patches,hidden)
-투영 adapter 만 encoder-side 로 추가한다(이 부분만 원문과 다름).
+Since the encoder uses the project's pretrained encoder, only a projection adapter
+mapping each modality's tokens (B,N,768) → (B,num_patches,hidden) is added encoder-side
+(this is the only difference from the original).
 """
 
 import math
@@ -39,7 +40,7 @@ import torch.nn.functional as F
 from torch.distributions.normal import Normal
 
 
-# ───────────────────────── MLP (원문 models.MLP) ─────────────────────────
+# ───────────────────────── MLP (original models.MLP) ─────────────────────────
 class MLP(nn.Module):
     def __init__(self, input_dim, hidden_dim, output_dim, num_layers,
                  activation=nn.ReLU(), dropout=0.5):
@@ -59,7 +60,7 @@ class MLP(nn.Module):
         return self.network(x)
 
 
-# ───────────────────────── Attention (원문 models.Attention) ─────────────
+# ───────────────────────── Attention (original models.Attention) ─────────────
 class Attention(nn.Module):
     def __init__(self, dim, num_heads=8, qkv_bias=False, attn_drop=0., proj_drop=0.):
         super().__init__()
@@ -85,7 +86,7 @@ class Attention(nn.Module):
         return self.proj_drop(self.proj(x))
 
 
-# ───────── NoisyGate (원문 AddtionalNoisyGate + fmoe.NoisyGate 헬퍼) ──────
+# ───────── NoisyGate (original AddtionalNoisyGate + fmoe.NoisyGate helpers) ──────
 class AdditionalNoisyGate(nn.Module):
     def __init__(self, d_model, num_expert, top_k=2):
         super().__init__()
@@ -101,9 +102,9 @@ class AdditionalNoisyGate(nn.Module):
         self.register_buffer("mean", torch.tensor([0.0]))
         self.register_buffer("std", torch.tensor([1.0]))
         self.loss = None
-        self._gates_full = None  # (T, E) — dense weighted gates (내부 전달용)
+        self._gates_full = None  # (T, E) — dense weighted gates (internal pass-through)
 
-    # fmoe.gates.NoisyGate 헬퍼들 --------------------------------------------
+    # fmoe.gates.NoisyGate helpers --------------------------------------------
     @staticmethod
     def cv_squared(x, eps=1e-10):
         if x.shape[0] == 1:
@@ -137,7 +138,7 @@ class AdditionalNoisyGate(nn.Module):
             self.loss = None
         return loss
 
-    # forward — 원문 AddtionalNoisyGate.forward 그대로 --------------------------
+    # forward — exactly the original AddtionalNoisyGate.forward --------------------------
     def forward(self, inp, expert_indices=None):
         clean_logits = inp @ self.w_gate
         raw_noise_stddev = inp @ self.w_noise
@@ -174,7 +175,7 @@ class AdditionalNoisyGate(nn.Module):
 
         zeros = torch.zeros_like(logits, requires_grad=True)
         gates = zeros.scatter(1, top_k_indices, top_k_gates)
-        self._gates_full = gates  # SMoE dense 계산용
+        self._gates_full = gates  # for SMoE dense computation
 
         if self.top_k < self.tot_expert and self.training:
             load = self._prob_in_top_k(clean_logits, noisy_logits, noise_stddev, top_logits).sum(0)
@@ -189,7 +190,7 @@ class AdditionalNoisyGate(nn.Module):
                 loss = loss + self.cv_squared(importance) + self.cv_squared(load)
             else:
                 imp1 = gates[full_modality_mask_expanded, :].sum(0)
-                load1 = load  # 원문: load1 = load[full...].sum(0); prob_in_top_k 이미 sum → 근사 유지
+                load1 = load  # original: load1 = load[full...].sum(0); prob_in_top_k already summed → keep approximation
                 loss_1 = self.cv_squared(imp1) + self.cv_squared(load1)
                 imp2 = gates[~full_modality_mask_expanded, 1:].sum(0)
                 loss_2 = self.cv_squared(imp2) + self.cv_squared(load)
@@ -202,7 +203,7 @@ class AdditionalNoisyGate(nn.Module):
         return top_k_indices, top_k_gates
 
 
-# ───────── Expert + Sparse-MoE (원문 _Expert + FMoETransformerMLP) ─────────
+# ───────── Expert + Sparse-MoE (original _Expert + FMoETransformerMLP) ─────────
 class Expert(nn.Module):
     def __init__(self, d_model, d_hidden, activation=nn.GELU()):
         super().__init__()
@@ -229,7 +230,7 @@ class FMoETransformerMLP(nn.Module):
     def forward(self, inp, expert_indices=None):
         shape = inp.shape
         x = inp.reshape(-1, self.d_model)              # (T, d)
-        self.gate(x, expert_indices)                   # 라우팅 + loss 누적
+        self.gate(x, expert_indices)                   # routing + loss accumulation
         gates = self.gate._gates_full                  # (T, E) dense weights
         out = torch.zeros_like(x)
         for e in range(self.num_expert):
@@ -240,7 +241,7 @@ class FMoETransformerMLP(nn.Module):
         return out.reshape(shape)
 
 
-# ───────── TransformerEncoderLayer (원문 models.TransformerEncoderLayer) ───
+# ───────── TransformerEncoderLayer (original models.TransformerEncoderLayer) ───
 class TransformerEncoderLayer(nn.Module):
     def __init__(self, num_experts, num_routers, d_model, num_head, dropout=0.1,
                  hidden_times=2, mlp_sparse=True, top_k=2):
@@ -268,7 +269,7 @@ class TransformerEncoderLayer(nn.Module):
         chunk = [item.shape[1] for item in x]
         xc = self.norm1(torch.cat(x, dim=1))
         xc = self.attn(xc, xc)
-        xc = xc + self.dropout1(xc)                    # 원문 그대로
+        xc = xc + self.dropout1(xc)                    # as in the original
         x = list(torch.split(xc, chunk, dim=1))
         for i in range(len(chunk)):
             if self.mlp_sparse:
@@ -302,10 +303,10 @@ class FlexMoEClassifier(nn.Module):
         self.num_patches = num_patches
         self.hidden_dim = hidden_dim
 
-        # encoder-side adapter: pretrained 토큰(B,N,dim) → (B,num_patches,hidden)
+        # encoder-side adapter: pretrained tokens (B,N,dim) → (B,num_patches,hidden)
         self.adapter = nn.ModuleDict({m: nn.Linear(dim, hidden_dim) for m in self.modalities})
 
-        # 원문 FlexMoE 본체
+        # original FlexMoE body
         layers = []
         sparse = True
         layers.append(TransformerEncoderLayer(num_experts, num_routers, hidden_dim,
@@ -327,14 +328,14 @@ class FlexMoEClassifier(nn.Module):
 
     @staticmethod
     def _combination_index(num_modalities):
-        """원문 get_modality_combinations: 큰 조합부터 → full modality = index 0."""
+        """Original get_modality_combinations: largest combinations first → full modality = index 0."""
         all_comb = []
         for i in range(num_modalities, 0, -1):
             all_comb.extend(combinations(range(num_modalities), i))
         return {tuple(sorted(c)): idx for idx, c in enumerate(all_comb)}
 
     def _mcs(self, valid):
-        """valid (B,M) bool → 조합 index (B,). 완전모달=0, 전결측=0(fallback)."""
+        """valid (B,M) bool → combination index (B,). full modality=0, all-missing=0 (fallback)."""
         B = valid.size(0)
         out = torch.zeros(B, dtype=torch.long, device=valid.device)
         for b in range(B):
@@ -343,7 +344,7 @@ class FlexMoEClassifier(nn.Module):
         return out
 
     def _adapt(self, tokens, m):
-        """(B,N,dim) → (B,num_patches,hidden): 투영 후 토큰축 adaptive pool."""
+        """(B,N,dim) → (B,num_patches,hidden): project then adaptive pool over the token axis."""
         h = self.adapter[m](tokens)                                  # (B,N,hidden)
         h = F.adaptive_avg_pool1d(h.transpose(1, 2), self.num_patches).transpose(1, 2)
         return h
@@ -353,7 +354,7 @@ class FlexMoEClassifier(nn.Module):
         B = valid.size(0)
         mcs = self._mcs(valid)                                        # (B,)
 
-        # 모달별 입력 토큰 구성 + 결측 bank 보충 (Eq.2)
+        # build per-modality input tokens + fill missing ones from the bank (Eq.2)
         inputs = []
         for mi, m in enumerate(self.modalities):
             enc = self._adapt(feats[f"{m}_tokens"], m)               # (B,num_patches,hidden)
@@ -363,7 +364,7 @@ class FlexMoEClassifier(nn.Module):
                 enc[~vm] = self.missing_embeds[mcs[~vm], mi]
             inputs.append(enc)
 
-        # pos_embed (concat 후 가산) → split
+        # pos_embed (add after concat) → split
         chunk = [t.shape[1] for t in inputs]
         x = torch.cat(inputs, dim=1) + self.pos_embed
         x = list(torch.split(x, chunk, dim=1))
@@ -377,7 +378,7 @@ class FlexMoEClassifier(nn.Module):
         x = torch.cat(x, dim=1)                                      # (B, hidden*M)
         logits = self.pred(x)                                        # (B, C)
 
-        # gate loss 수집 + clear
+        # collect gate loss + clear
         gate_loss = self._collect_gate_loss(x.device)
         return logits, {"gate": gate_loss}
 

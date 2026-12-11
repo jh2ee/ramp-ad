@@ -7,7 +7,7 @@ from datetime import datetime
 
 
 def setup_logger(log_dir: str, name: str = "ramp"):
-    """콘솔 + 파일 로거 구성."""
+    """Set up a console + file logger."""
     os.makedirs(log_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = os.path.join(log_dir, f"{name}_{ts}.log")
@@ -15,7 +15,7 @@ def setup_logger(log_dir: str, name: str = "ramp"):
     logger = logging.getLogger(name)
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
-    logger.propagate = False  # 루트 로거로 전파 차단 (중복 출력 방지)
+    logger.propagate = False  # block propagation to the root logger (prevents duplicate output)
 
     fmt = logging.Formatter("%(asctime)s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 

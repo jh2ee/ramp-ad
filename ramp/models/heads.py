@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 class ProjectionHead(nn.Module):
     """
-    contrastive용 projection head (간단한 2-layer MLP).
+    Projection head for contrastive learning (simple 2-layer MLP).
     """
     def __init__(self, in_dim: int, out_dim: int = 256):
         super().__init__()
@@ -22,9 +22,9 @@ class ProjectionHead(nn.Module):
 
 class ClassifierHead(nn.Module):
     """
-    다운스트림 분류용 head.
-    - label이 binary면 out_dim=1 후 sigmoid/BCE
-    - multi-class면 out_dim=K 후 softmax/CE
+    Head for downstream classification.
+    - For binary labels, use out_dim=1 followed by sigmoid/BCE
+    - For multi-class, use out_dim=K followed by softmax/CE
     """
     def __init__(self, in_dim: int, out_dim: int):
         super().__init__()
@@ -36,10 +36,10 @@ class ClassifierHead(nn.Module):
 
 class VarLenTransformerClassifier(nn.Module):
     """
-    가변 길이 모달리티 토큰을 입력받는 소형 Transformer 기반 분류기.
-    일부 모달리티가 누락되어도 존재하는 모달리티의 표현만으로 예측 가능.
-    - 입력: tokens (B, M, D), valid_mask (B, M) True = 해당 모달 존재
-    - key_padding_mask로 누락 위치를 제외하고 attention 후, valid 토큰만 mean pool -> linear
+    Small Transformer-based classifier that takes variable-length modality tokens.
+    Can predict using only the representations of present modalities even when some are missing.
+    - Input: tokens (B, M, D), valid_mask (B, M) True = modality present
+    - Excludes missing positions via key_padding_mask during attention, then mean-pools only valid tokens -> linear
     """
     def __init__(
         self,
@@ -74,8 +74,8 @@ class VarLenTransformerClassifier(nn.Module):
         valid_mask: torch.Tensor,
     ) -> torch.Tensor:
         """
-        tokens: (B, M, D), valid_mask: (B, M) True = 모달리티 존재
-        key_padding_mask: True인 위치는 attention에서 제외 (누락 = True)
+        tokens: (B, M, D), valid_mask: (B, M) True = modality present
+        key_padding_mask: positions that are True are excluded from attention (missing = True)
         """
         B, M, D = tokens.shape
         device = tokens.device
@@ -88,7 +88,7 @@ class VarLenTransformerClassifier(nn.Module):
 
         h = self.transformer(x, src_key_padding_mask=key_padding_mask)  # (B, M, D)
 
-        # valid 위치만 mean pool (샘플별)
+        # mean pool only valid positions (per sample)
         valid_float = valid_mask.float().unsqueeze(-1)  # (B, M, 1)
         denom = valid_float.sum(dim=1).clamp(min=1e-6)  # (B, 1)
         pooled = (h * valid_float).sum(dim=1) / denom   # (B, D)
@@ -100,8 +100,8 @@ class VarLenTransformerClassifier(nn.Module):
 
 class MAEOutputClassifier(nn.Module):
     """
-    Latent MAE encoder의 출력(복원된 토큰)을 입력으로 하는 분류기.
-    - 입력: mae_pred (B, M, D) -> flatten -> linear
+    Classifier that takes the Latent MAE encoder output (reconstructed tokens) as input.
+    - Input: mae_pred (B, M, D) -> flatten -> linear
     """
     def __init__(self, embed_dim: int, num_modalities: int, num_classes: int):
         super().__init__()

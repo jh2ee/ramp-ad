@@ -14,7 +14,7 @@ from ramp.utils.losses import masked_info_nce_loss, asymmetric_info_nce_loss
 def dimwise_recon_loss(pred: torch.Tensor, target: torch.Tensor, loss_mask: torch.Tensor):
     """
     pred/target: (B,M,D)
-    loss_mask:   (B,M,D) True 위치만 MSE 계산
+    loss_mask:   (B,M,D) compute MSE only at True positions
     """
     diff = (pred - target) ** 2  # (B,M,D)
     diff = diff * loss_mask.float()
@@ -29,10 +29,10 @@ def patch_feature_recon_loss(
 ) -> torch.Tensor:
     """
     Masked patch reconstruction loss (element-wise MSE).
-    PatchFeatureMAE / RawPixelMAE 공용.
+    Shared by PatchFeatureMAE / RawPixelMAE.
 
     pred/target: (B, N, D)
-    loss_mask:   (B, N) bool — True = loss 계산 위치
+    loss_mask:   (B, N) bool -- True = position where loss is computed
     """
     if not loss_mask.any():
         return pred.sum() * 0.0
@@ -44,14 +44,14 @@ def patch_feature_recon_loss(
 
 class Stage2Trainer(BaseTrainer):
     """
-    업데이트 포인트:
+    Update points:
       - latent dim-wise masking ratio schedule:
-          초기: 0.50 -> warmup 끝날 때 0.75
-          이후: 0.75 -> mask_end 까지 선형 증가
-      - warmup 이후: modality full masking(synth missing) 추가
-      - real missing: recon loss에서 제외, contrastive에서도 해당 pair 제외
-      - synth full masking(존재하는 모달을 가리는 경우): recon loss 포함
-      - synth_missing_warmup_epochs: synth missing 시작 epoch (warmup_epochs와 별도)
+          start: 0.50 -> 0.75 by the end of warmup
+          after: 0.75 -> linearly increases up to mask_end
+      - after warmup: add modality full masking (synth missing)
+      - real missing: excluded from recon loss, and that pair is also excluded from contrastive
+      - synth full masking (masking an existing modality): included in recon loss
+      - synth_missing_warmup_epochs: epoch at which synth missing starts (separate from warmup_epochs)
     """
     def __init__(
         self,
@@ -62,7 +62,7 @@ class Stage2Trainer(BaseTrainer):
         hook_layers,
         temperature: float,
 
-        # 마스킹 스케줄
+        # masking schedule
         mask_start: float,
         mask_mid: float,
         mask_end: float,
@@ -71,24 +71,24 @@ class Stage2Trainer(BaseTrainer):
 
         # synth missing
         synth_missing_prob: float,
-        synth_missing_warmup_epochs: int = None,  # None이면 warmup_epochs와 동일
+        synth_missing_warmup_epochs: int = None,  # if None, same as warmup_epochs
 
-        # reconstruction branch (cls → dimension-wise, patch/slice → token-wise 자동)
+        # reconstruction branch (cls -> dimension-wise, patch/slice -> token-wise automatically)
         recon_branch: str = "cls",  # "cls", "patch", "slice"
 
-        # SNP를 contrastive pair에 포함할지 여부
+        # whether to include SNP in the contrastive pairs
         snp_contrastive: bool = False,
 
-        # 레이어별 contrastive loss 가중치 (hook_layers 순서에 대응)
+        # per-layer contrastive loss weights (corresponding to hook_layers order)
         contrastive_weights: "list[float] | None" = None,
 
-        # reconstruction loss 가중치: loss = c_loss + recon_weight * r_loss
+        # reconstruction loss weight: loss = c_loss + recon_weight * r_loss
         recon_weight: float = 1.0,
 
-        # reconstruction 모듈 사용 여부 (False면 LatentMAE 없이 contrastive only)
+        # whether to use the reconstruction module (if False, contrastive only, without LatentMAE)
         use_recon: bool = True,
 
-        # visualization 주기 (0이면 비활성화)
+        # visualization interval (0 to disable)
         vis_interval: int = 10,
 
         # TensorBoard writer (optional)
@@ -105,7 +105,7 @@ class Stage2Trainer(BaseTrainer):
         self.max_epochs = max_epochs
 
         self.synth_missing_prob = synth_missing_prob
-        # synth_missing_warmup_epochs가 None이면 warmup_epochs와 동일하게 동작
+        # if synth_missing_warmup_epochs is None, behave the same as warmup_epochs
         self.synth_missing_warmup_epochs = (
             synth_missing_warmup_epochs if synth_missing_warmup_epochs is not None
             else warmup_epochs
@@ -116,20 +116,20 @@ class Stage2Trainer(BaseTrainer):
         if contrastive_weights is None:
             contrastive_weights = [0.01, 0.05, 0.1]
         assert len(contrastive_weights) == len(self.hook_layers), \
-            f"contrastive_weights({len(contrastive_weights)})와 hook_layers({len(self.hook_layers)}) 길이가 다릅니다."
+            f"contrastive_weights({len(contrastive_weights)}) and hook_layers({len(self.hook_layers)}) have different lengths."
         self.contrastive_weights = contrastive_weights
         self.recon_weight = recon_weight
         self.use_recon = use_recon
 
         self.vis_interval = vis_interval
         self.writer = writer
-        self.global_step = 0  # TensorBoard x축
+        self.global_step = 0  # TensorBoard x-axis
 
     @staticmethod
     def _subset_batch(batch: Dict[str, torch.Tensor], keep_mask: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
-        keep_mask=True 인 샘플만 남겨 배치를 축소한다.
-        batch-first tensor만 부분 선택하고, 나머지는 그대로 둔다.
+        Shrink the batch, keeping only samples where keep_mask=True.
+        Subset only batch-first tensors; leave the rest unchanged.
         """
         new_batch = {}
         B = int(keep_mask.numel())
@@ -142,8 +142,8 @@ class Stage2Trainer(BaseTrainer):
 
     def _pick_synth_full(self, real_missing: torch.Tensor, epoch: int) -> torch.Tensor:
         """
-        real_missing: (B, M) True=실제 누락 (M=2 or 3)
-        반환: synth_full (B, M)
+        real_missing: (B, M) True=actually missing (M=2 or 3)
+        Returns: synth_full (B, M)
         """
         B, M = real_missing.shape
         device = real_missing.device
@@ -164,7 +164,7 @@ class Stage2Trainer(BaseTrainer):
 
     def _mask_ratio(self, epoch: int) -> float:
         """
-        epoch에 따른 dim-wise mask ratio 반환
+        Return the dim-wise mask ratio as a function of epoch
           - epoch < warmup: start -> mid
           - epoch >= warmup: mid -> end
         """
@@ -181,22 +181,22 @@ class Stage2Trainer(BaseTrainer):
 
     def _build_cls_masks(self, batch: Dict[str, torch.Tensor], epoch: int, D: int):
         """
-        반환:
-          - input_mask: (B,M,D)  True=MAE 입력에서 mask 처리 (M=2 or 3)
-          - loss_mask:  (B,M,D)  True=복원 loss 계산 포함
-          - synth_full: (B,M)    True=해당 모달을 full masking(존재 모달을 가린 것)
+        Returns:
+          - input_mask: (B,M,D)  True=masked in the MAE input (M=2 or 3)
+          - loss_mask:  (B,M,D)  True=included in the reconstruction loss
+          - synth_full: (B,M)    True=that modality is full-masked (masking an existing modality)
         """
         B = batch["t1"].size(0)
         device = batch["t1"].device
         use_snp = getattr(self, "use_snp", True)
 
-        # real missing 플래그(모달 토큰 단위)
+        # real missing flags (per modality token)
         missing_list = [batch["missing_t1"], batch["missing_pet"]]
         if use_snp:
             missing_list.append(batch["missing_snp"])
         real_missing = torch.stack(missing_list, dim=1)  # (B, M)
 
-        # -------- CLS는 항상 dimension-wise masking (ratio 적용) --------
+        # -------- CLS always uses dimension-wise masking (ratio applied) --------
         M = real_missing.size(1)  # 2 or 3
         ratio = self._mask_ratio(epoch)
         rand = torch.rand((B, M, D), device=device)
@@ -204,11 +204,11 @@ class Stage2Trainer(BaseTrainer):
 
         input_mask = input_mask | real_missing.unsqueeze(-1).expand(B, M, D)
 
-        # -------- synth full masking (synth_missing_warmup 이후) --------
+        # -------- synth full masking (after synth_missing_warmup) --------
         synth_full = self._pick_synth_full(real_missing, epoch)
         input_mask = input_mask | synth_full.unsqueeze(-1).expand(B, M, D)
 
-        # -------- loss mask 구성 --------
+        # -------- build loss mask --------
         loss_mask = input_mask.clone()
         loss_mask = loss_mask & (~real_missing.unsqueeze(-1).expand(B, M, D))
         loss_mask = loss_mask | synth_full.unsqueeze(-1).expand(B, M, D)
@@ -217,11 +217,11 @@ class Stage2Trainer(BaseTrainer):
 
     def _build_patch_masks(self, model, batch: Dict[str, torch.Tensor], epoch: int, D: int):
         """
-        patch/sequence 토큰 복원용 마스크 생성.
-        - ViT: CLS 제외 patch 토큰 N개
-        - BERT: CLS 제외 sequence 토큰 L-1개 (padding 제외)
+        Build masks for patch/sequence token reconstruction.
+        - ViT: N patch tokens excluding CLS
+        - BERT: L-1 sequence tokens excluding CLS (padding excluded)
 
-        반환:
+        Returns:
           - input_mask: (B,T,D)
           - loss_mask:  (B,T,D)
           - synth_full: (B,3)
@@ -230,15 +230,15 @@ class Stage2Trainer(BaseTrainer):
         B = batch["t1"].size(0)
         device = batch["t1"].device
 
-        # 토큰 길이 산출
+        # compute token lengths
         n_t1 = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
         n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
-        # snp_input_ids: (B, G, L) — G gene. SNP encoder 출력에는 CLS 없음, 전체 G개 사용
+        # snp_input_ids: (B, G, L) -- G genes. SNP encoder output has no CLS, use all G
         n_snp = int(batch["snp_input_ids"].size(1))
 
         ratio = self._mask_ratio(epoch)
 
-        # real missing (모달 단위)
+        # real missing (per modality)
         real_missing = torch.stack([batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1)  # (B,3)
         synth_full = self._pick_synth_full(real_missing, epoch)  # (B,3)
 
@@ -246,11 +246,11 @@ class Stage2Trainer(BaseTrainer):
         valid_t1_tok = (~batch["missing_t1"]).unsqueeze(1).expand(B, n_t1)  # (B,n_t1)
         valid_pet_tok = (~batch["missing_pet"]).unsqueeze(1).expand(B, n_pet)  # (B,n_pet)
 
-        # gene-level validity: 실제 token이 1개 이상인 gene만 유효 (empty string gene 제외)
-        # snp_attention_mask: (B, G, L) → gene별 합산 > 1 이면 유효 (CLS 제외 token 존재)
+        # gene-level validity: only genes with at least 1 real token are valid (empty-string genes excluded)
+        # snp_attention_mask: (B, G, L) -> valid if the per-gene sum > 1 (there are non-CLS tokens)
         if n_snp > 0:
             gene_valid = (batch["snp_attention_mask"].sum(dim=-1) > 1).bool()  # (B, G)
-            attn = gene_valid  # (B, G) = (B, n_snp), CLS 없으므로 전체 사용
+            attn = gene_valid  # (B, G) = (B, n_snp), no CLS so use all
         else:
             attn = batch["snp_attention_mask"].new_zeros((B, 0), dtype=torch.bool)
         valid_snp_tok = ((~batch["missing_snp"]).unsqueeze(1).expand(B, n_snp)) & attn  # (B,n_snp)
@@ -263,14 +263,14 @@ class Stage2Trainer(BaseTrainer):
             rand = torch.rand((B, n_tok, 1), device=device)
             base = ((rand < ratio) & valid_tok.unsqueeze(-1)).expand(B, n_tok, D)  # (B,n_tok,D)
 
-            # input: real missing / synth full 은 전 토큰 전 차원 마스크
+            # input: real missing / synth full mask all tokens and all dims
             input_m = base | missing_flag.view(B, 1, 1).expand(B, n_tok, D) | synth_flag.view(B, 1, 1).expand(B, n_tok, D)
 
-            # loss: 기본은 input에서 마스크된 위치만
+            # loss: by default only the positions masked in input
             loss_m = input_m.clone()
-            # real missing 제외
+            # exclude real missing
             loss_m = loss_m & (~missing_flag.view(B, 1, 1).expand(B, n_tok, D))
-            # synth full은 포함
+            # include synth full
             loss_m = loss_m | synth_flag.view(B, 1, 1).expand(B, n_tok, D)
 
             return input_m, loss_m
@@ -279,7 +279,7 @@ class Stage2Trainer(BaseTrainer):
         input_pet, loss_pet = _token_mask(n_pet, valid_pet_tok, batch["missing_pet"], synth_full[:, 1])
         input_snp, loss_snp = _token_mask(n_snp, valid_snp_tok, batch["missing_snp"], synth_full[:, 2])
 
-        # text padding은 loss에서 반드시 제외
+        # text padding must be excluded from the loss
         if n_snp > 0:
             pad_mask = attn.unsqueeze(-1).expand(B, n_snp, D)
             loss_snp = loss_snp & pad_mask
@@ -291,25 +291,25 @@ class Stage2Trainer(BaseTrainer):
 
     def _build_slice_masks(self, model, batch: Dict[str, torch.Tensor], epoch: int, D: int):
         """
-        slice mode 복원용 마스크 생성.
-        T1/PET를 per-slice (B*D_t1*N_t1 + D_pet*N_pet + G) 시퀀스로 취급.
+        Build masks for slice-mode reconstruction.
+        Treat T1/PET as a per-slice (B*D_t1*N_t1 + D_pet*N_pet + G) sequence.
 
-        반환:
+        Returns:
           - input_mask: (B, D_t1*N_t1 + D_pet*N_pet + G, D)
           - loss_mask:  (B, D_t1*N_t1 + D_pet*N_pet + G, D)
           - synth_full: (B, 3)
           - ratio: float
-          - n_t1_total: int  (D_t1 * N_t1, T1 분리 기준)
-          - n_pet_total: int (D_pet * N_pet, PET 분리 기준)
+          - n_t1_total: int  (D_t1 * N_t1, T1 split boundary)
+          - n_pet_total: int (D_pet * N_pet, PET split boundary)
         """
         B = batch["t1"].size(0)
         device = batch["t1"].device
 
-        # 슬라이스 수
-        D_t1 = batch["t1"].size(2)   # (B, C, D, H, W) → dim 2 = depth
+        # number of slices
+        D_t1 = batch["t1"].size(2)   # (B, C, D, H, W) -> dim 2 = depth
         D_pet = batch["pet"].size(2)
 
-        # 슬라이스당 패치 수
+        # number of patches per slice
         n_t1  = int(model.t1_encoder.vit.pos_embed.size(1) - 1)
         n_pet = int(model.pet_encoder.vit.pos_embed.size(1) - 1)
         n_snp = int(batch["snp_input_ids"].size(1))
@@ -324,7 +324,7 @@ class Stage2Trainer(BaseTrainer):
         )
         synth_full = self._pick_synth_full(real_missing, epoch)
 
-        # valid token masks (slice 전체를 한 sample 단위로 처리)
+        # valid token masks (treat all slices as one sample unit)
         valid_t1_tok  = (~batch["missing_t1"]).unsqueeze(1).expand(B, n_t1_total)
         valid_pet_tok = (~batch["missing_pet"]).unsqueeze(1).expand(B, n_pet_total)
 
@@ -364,12 +364,12 @@ class Stage2Trainer(BaseTrainer):
 
     def _build_raw_token_masks(self, model, batch: Dict[str, torch.Tensor], epoch: int):
         """
-        Raw pixel reconstruction용 per-slice token masks.
-        PatchMAETrainer._build_token_masks()와 동일 로직 (항상 per-slice).
+        Per-slice token masks for raw pixel reconstruction.
+        Same logic as PatchMAETrainer._build_token_masks() (always per-slice).
 
-        반환:
+        Returns:
           t1_input_mask, pet_input_mask, t1_loss_mask, pet_loss_mask, synth_full, ratio
-          - 마스크 shape: (B*D_mod, N_mod) bool
+          - mask shape: (B*D_mod, N_mod) bool
         """
         B = batch["t1"].size(0)
         device = batch["t1"].device
@@ -416,7 +416,7 @@ class Stage2Trainer(BaseTrainer):
         n_t1: int,
         n_pet: int,
     ):
-        """patch mode에서 T1/PET/SNP별 recon loss를 분리 계산."""
+        """In patch mode, compute recon loss separately for T1/PET/SNP."""
         def _modal_loss(start, end):
             p = pred[:, start:end, :]
             t = target[:, start:end, :]
@@ -444,7 +444,7 @@ class Stage2Trainer(BaseTrainer):
         n_steps = len(loader)
         phase = "warmup" if epoch < self.warmup_epochs else "train "
 
-        # patch mode에서 n_t1/n_pet는 첫 배치에서 확정
+        # in patch mode, n_t1/n_pet are fixed on the first batch
         _n_t1 = _n_pet = None
 
         use_snp = getattr(self, "use_snp", True)
@@ -527,8 +527,8 @@ class Stage2Trainer(BaseTrainer):
                     w = self.contrastive_weights[layer_idx]
                     z_t1 = feats[f"t1_L{L}"]
                     z_pet = feats[f"pet_L{L}"]
-                    # positive: valid_t1 & valid_pet (동일 subject 쌍)
-                    # negative pool: valid_t1 전체 / valid_pet 전체 (partial-modal 포함)
+                    # positive: valid_t1 & valid_pet (same-subject pairs)
+                    # negative pool: all of valid_t1 / all of valid_pet (including partial-modal)
                     layer_c = asymmetric_info_nce_loss(z_t1, z_pet, valid_t1, valid_pet, temperature=self.temperature)
 
                     if self.snp_contrastive:
@@ -579,11 +579,11 @@ class Stage2Trainer(BaseTrainer):
             r_val = r_loss.item()
             l_val = loss.item()
 
-            # NaN/Inf 배치 skip (빈 슬라이스 등 forward NaN 방어)
+            # skip NaN/Inf batch (guards against forward NaN from e.g. empty slices)
             if not (torch.isfinite(loss)):
                 self.logger.warning(
-                    f"  ⚠  NaN/Inf loss at E{epoch} step {step} "
-                    f"(c={c_val:.4f} r={r_val:.4f}) — batch skipped"
+                    f"  [!] NaN/Inf loss at E{epoch} step {step} "
+                    f"(c={c_val:.4f} r={r_val:.4f}) -- batch skipped"
                 )
                 optimizer.zero_grad(set_to_none=True)
                 continue
@@ -619,7 +619,7 @@ class Stage2Trainer(BaseTrainer):
                     f"loss {l_val:.4f}  c {c_val:.4f}  r {r_val:.4f} | mask {ratio:.3f}"
                 )
 
-        # ---------- Epoch 집계 ----------
+        # ---------- Epoch aggregation ----------
         avg_loss = total_loss   / max(1, processed_steps)
         avg_c    = total_c_loss / max(1, processed_steps)
         avg_r    = total_r_loss / max(1, processed_steps)
@@ -656,12 +656,12 @@ class Stage2Trainer(BaseTrainer):
         in_chans: int = 1,
     ) -> torch.Tensor:
         """
-        Flatten된 2D patch tensor를 다시 이미지로 복원한다.
+        Reconstruct a flattened 2D patch tensor back into an image.
 
         Args:
             patches: (N, patch_dim)
             patch_size: 2D square patch size
-            out_hw: 원본 (H, W). patchify와 동일하게 나누어떨어지는 영역만 사용
+            out_hw: original (H, W). Uses only the evenly divisible region, same as patchify
         Returns:
             (C, H_trim, W_trim)
         """
@@ -804,7 +804,7 @@ class Stage2Trainer(BaseTrainer):
                             pet_token_mask=pet_in,
                         )
                 except Exception as e:
-                    self.logger.warning(f"[vis] raw reconstruction forward 오류 건너뜀: {e}")
+                    self.logger.warning(f"[vis] raw reconstruction forward error, skipping: {e}")
                     continue
 
                 D_t1 = batch["t1"].size(2)
@@ -825,7 +825,7 @@ class Stage2Trainer(BaseTrainer):
                         self._build_raw_recon_panel(model, batch, mae_output, sample_idx, "pet"),
                     ]
                 except Exception as e:
-                    self.logger.warning(f"[vis] raw reconstruction panel 생성 실패: {e}")
+                    self.logger.warning(f"[vis] failed to build raw reconstruction panel: {e}")
                     continue
 
                 vis_ratio = float(ratio)
@@ -839,7 +839,7 @@ class Stage2Trainer(BaseTrainer):
             model.train()
 
         if vis_rows is None:
-            self.logger.warning("[vis] raw reconstruction 시각화용 valid T1/PET sample을 찾지 못했습니다.")
+            self.logger.warning("[vis] could not find a valid T1/PET sample for raw reconstruction visualization.")
             return
 
         fig, axes = plt.subplots(len(vis_rows), 3, figsize=(10, 6))
@@ -890,13 +890,13 @@ class Stage2Trainer(BaseTrainer):
             img = PILImage.open(path).convert("RGB")
             self.writer.add_image("vis/raw_recon", TF.to_tensor(img), epoch)
         plt.close(fig)
-        self.logger.info(f"[vis] raw reconstruction 저장 → {path}")
+        self.logger.info(f"[vis] raw reconstruction saved -> {path}")
 
     def _collect_features(self, model, loader, n_samples: int):
         """
-        loader를 순회하며 모든 hook layer의 projection features + 메타 정보를 수집한다.
-        반환 dict:
-          t1_feats  : {L: (N, D) tensor}  — 각 hook layer별
+        Iterate over the loader and collect projection features + metadata for all hook layers.
+        Returned dict:
+          t1_feats  : {L: (N, D) tensor}  -- per hook layer
           pet_feats : {L: (N, D) tensor}
           valid_t1  : (N,) bool ndarray
           valid_pet : (N,) bool ndarray
@@ -938,7 +938,7 @@ class Stage2Trainer(BaseTrainer):
                         dummy_cls = torch.zeros((B, M, D), dtype=torch.bool, device=self.device)
                         feats, *_ = model(batch, input_mask=dummy_cls)
                 except Exception as e:
-                    self.logger.warning(f"[vis] forward 오류 건너뜀: {e}")
+                    self.logger.warning(f"[vis] forward error, skipping: {e}")
                     continue
 
                 for L in self.hook_layers:
@@ -976,20 +976,20 @@ class Stage2Trainer(BaseTrainer):
         n_samples: int = 300,
     ):
         """
-        매 vis_interval 에폭마다 호출.
-        [SSL 학습 품질 직접 측정]
-        1. Retrieval metric  : R@1, R@5, MedR  (T1→PET cross-modal 검색)
-        2. Similarity matrix : T1-PET cosine sim, 대각선 vs off-diagonal
-        3. t-SNE (modality)  : T1(●)/PET(▲) 색상, 매칭 쌍 연결선
-        [추가 보조 정보]
-        4. Feature norm      : representation collapse 감지
-        5. Raw reconstruction: recon_branch='raw'일 때 target / prediction / diff panel 저장
+        Called every vis_interval epochs.
+        [Direct measurement of SSL training quality]
+        1. Retrieval metric  : R@1, R@5, MedR  (T1->PET cross-modal retrieval)
+        2. Similarity matrix : T1-PET cosine sim, diagonal vs off-diagonal
+        3. t-SNE (modality)  : T1(circle)/PET(triangle) colors, matched-pair connecting lines
+        [Additional auxiliary info]
+        4. Feature norm      : detect representation collapse
+        5. Raw reconstruction: when recon_branch='raw', save target / prediction / diff panels
         """
         try:
             import matplotlib
             matplotlib.use("Agg")
         except ImportError:
-            self.logger.warning("[vis] matplotlib 없음 — visualization 건너뜀")
+            self.logger.warning("[vis] matplotlib not available -- skipping visualization")
             return
 
         vis_dir = os.path.join(out_dir, "vis")
@@ -1007,7 +1007,7 @@ class Stage2Trainer(BaseTrainer):
         ptids     = data["ptids"]
         last_L    = self.hook_layers[-1]
 
-        # ── 1. Retrieval metric & Similarity matrix (마지막 layer 기준) ─
+        # -- 1. Retrieval metric & Similarity matrix (based on the last layer) --
         full_mask = valid_t1 & valid_pet
         n_full = int(full_mask.sum())
         if n_full >= 4:
@@ -1031,13 +1031,13 @@ class Stage2Trainer(BaseTrainer):
                 r1, r5, medr, epoch, vis_dir
             )
 
-        # ── 2. t-SNE: 각 hook layer 가로 배열 ─────────────────────────
+        # -- 2. t-SNE: each hook layer arranged horizontally --
         self._vis_tsne_modality(
             t1_feats, pet_feats, valid_t1, valid_pet, ptids,
             epoch, vis_dir, labels=labels,
         )
 
-        # ── 3. Feature norm ────────────────────────────────────────────
+        # -- 3. Feature norm --
         t1_f   = t1_feats[last_L]
         pet_f  = pet_feats[last_L]
         t1_norm  = t1_f[valid_t1].norm(dim=-1).mean().item()  if valid_t1.sum()  > 0 else 0.0
@@ -1059,9 +1059,9 @@ class Stage2Trainer(BaseTrainer):
     @staticmethod
     def _compute_retrieval_metrics(t1_f: torch.Tensor, pet_f: torch.Tensor):
         """
-        T1→PET cross-modal retrieval 지표 계산.
-        입력: full-modality 샘플의 T1/PET feature (N, D).
-        반환: R@1, R@5, MedR, diag_mean, offdiag_mean
+        Compute T1->PET cross-modal retrieval metrics.
+        Input: T1/PET features (N, D) of full-modality samples.
+        Returns: R@1, R@5, MedR, diag_mean, offdiag_mean
         """
         t1_n  = torch.nn.functional.normalize(t1_f,  dim=-1)
         pet_n = torch.nn.functional.normalize(pet_f, dim=-1)
@@ -1070,8 +1070,8 @@ class Stage2Trainer(BaseTrainer):
 
         ranks = []
         for i in range(N):
-            # i번째 T1에 대해 모든 PET를 내림차순 정렬
-            order = np.argsort(-sim[i])            # 내림차순
+            # sort all PETs in descending order for the i-th T1
+            order = np.argsort(-sim[i])            # descending
             rank  = int(np.where(order == i)[0][0]) + 1   # 1-based
             ranks.append(rank)
 
@@ -1096,7 +1096,7 @@ class Stage2Trainer(BaseTrainer):
     ):
         """
         T1-PET cosine similarity matrix.
-        대각선 = matched pair. 학습이 잘 될수록 대각선이 밝아짐.
+        Diagonal = matched pair. The better training goes, the brighter the diagonal.
         """
         try:
             import matplotlib.pyplot as plt
@@ -1114,7 +1114,7 @@ class Stage2Trainer(BaseTrainer):
         im = ax.imshow(sim, vmin=-1, vmax=1, cmap="RdBu_r", aspect="auto")
         plt.colorbar(im, ax=ax)
 
-        # 대각선 강조
+        # highlight the diagonal
         diag_x = diag_y = np.arange(N)
         ax.scatter(diag_x, diag_y, s=8, c="lime", marker=".", zorder=5, label="matched pair")
         ax.legend(fontsize=7, loc="upper right")
@@ -1136,7 +1136,7 @@ class Stage2Trainer(BaseTrainer):
             img = PILImage.open(path).convert("RGB")
             self.writer.add_image("vis/simmat", TF.to_tensor(img), epoch)
         plt.close(fig)
-        self.logger.info(f"[vis] sim-matrix 저장 → {path}")
+        self.logger.info(f"[vis] sim-matrix saved -> {path}")
 
     def _vis_tsne_modality(
         self,
@@ -1151,14 +1151,14 @@ class Stage2Trainer(BaseTrainer):
         max_lines: int = 40,
     ):
         """
-        각 hook layer의 t-SNE를 한 이미지에 가로로 배열.
+        Arrange each hook layer's t-SNE horizontally in a single image.
 
-        labels가 주어지고 2개 이상 class가 존재하면:
-          색상 = class (AD=빨강, CN=파랑),  마커 = modality (T1=●, PET=▲)
-        labels가 없거나 단일 class면 (SSL-only fallback):
-          색상 = modality (T1=파랑, PET=빨강)
+        If labels are given and at least 2 classes exist:
+          color = class (AD=red, CN=blue),  marker = modality (T1=circle, PET=triangle)
+        If labels are absent or there is a single class (SSL-only fallback):
+          color = modality (T1=blue, PET=red)
 
-        회색 선: 같은 subject의 T1-PET 쌍 연결 (짧을수록 alignment 좋음)
+        Gray line: connects a same-subject T1-PET pair (shorter = better alignment)
         """
         try:
             import matplotlib.pyplot as plt
@@ -1171,7 +1171,7 @@ class Stage2Trainer(BaseTrainer):
         if len(idx_t1) < 5 or len(idx_pet) < 5:
             return
 
-        # class 구분 가능 여부 판단
+        # determine whether classes can be distinguished
         use_class_color = (
             labels is not None
             and len(np.unique(labels[np.concatenate([idx_t1, idx_pet])])) >= 2
@@ -1187,7 +1187,7 @@ class Stage2Trainer(BaseTrainer):
             t1_f  = t1_feats[L]
             pet_f = pet_feats[L]
 
-            # 벡터 구성
+            # build vectors
             vecs, tags, sample_labels, sample_ptids = [], [], [], []
             for i in idx_t1:
                 vecs.append(t1_f[i].numpy())
@@ -1220,14 +1220,14 @@ class Stage2Trainer(BaseTrainer):
                     random_state=42, max_iter=500
                 ).fit_transform(vecs_arr)
             except Exception as e:
-                self.logger.warning(f"[vis] t-SNE L{L} 실패: {e}")
+                self.logger.warning(f"[vis] t-SNE L{L} failed: {e}")
                 ax.set_title(f"L{L}: t-SNE failed")
                 continue
             if np.any(np.isnan(emb)) or np.any(np.isinf(emb)):
                 ax.set_title(f"L{L}: t-SNE NaN (features collapsed)")
                 continue
 
-            # matched pair 연결선
+            # matched-pair connecting lines
             ptid_to_t1_emb = {sample_ptids[i]: emb[i] for i in range(t1_count)}
             line_pairs = []
             for j in range(t1_count, len(sample_ptids)):
@@ -1242,7 +1242,7 @@ class Stage2Trainer(BaseTrainer):
                 )
 
             if use_class_color:
-                # 색상=class, 마커=modality
+                # color=class, marker=modality
                 combos = [
                     (0, 0, "#4C9BE8", "o",  "CN-T1"),
                     (0, 1, "#4C9BE8", "^",  "CN-PET"),
@@ -1261,7 +1261,7 @@ class Stage2Trainer(BaseTrainer):
                         edgecolors="white", linewidths=0.3, zorder=2,
                     )
             else:
-                # fallback: 색상=modality (기존 SSL 동작)
+                # fallback: color=modality (legacy SSL behavior)
                 sel_t1  = tags_arr == 0
                 sel_pet = tags_arr == 1
                 ax.scatter(
@@ -1306,4 +1306,4 @@ class Stage2Trainer(BaseTrainer):
             img = PILImage.open(path).convert("RGB")
             self.writer.add_image("vis/tsne", TF.to_tensor(img), epoch)
         plt.close(fig)
-        self.logger.info(f"[vis] t-SNE ({n_layers}layers) 저장 → {path}")
+        self.logger.info(f"[vis] t-SNE ({n_layers}layers) saved -> {path}")

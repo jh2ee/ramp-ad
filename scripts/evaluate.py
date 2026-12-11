@@ -1,7 +1,7 @@
 # scripts/evaluate_representation.py
 # -*- coding: utf-8 -*-
 """
-Stage2 checkpoint의 Representation Quality + Local Consistency 평가.
+Evaluate Representation Quality + Local Consistency of a Stage2 checkpoint.
 
 1. Representation Quality:
    - Silhouette score (cosine distance)
@@ -11,9 +11,9 @@ Stage2 checkpoint의 Representation Quality + Local Consistency 평가.
 2. Local Consistency:
    - Patch-level similarity (adjacent patch cosine sim)
    - Patch variance (within-sample patch feature norm std)
-   - Reconstruction consistency (MAE reconstruction R², MAE 모델 전용)
+   - Reconstruction consistency (MAE reconstruction R², MAE models only)
 
-출력:
+Output:
    - representation_quality.csv
    - local_consistency.csv
    - console summary
@@ -74,9 +74,9 @@ def parse_args():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--ckpt", type=str, required=True)
-    p.add_argument("--csv", type=str, required=True, help="테스트 CSV")
+    p.add_argument("--csv", type=str, required=True, help="Test CSV")
     p.add_argument("--out-dir", type=str, default=None,
-                   help="결과 저장 디렉토리 (미지정 시 ckpt 디렉토리)")
+                   help="Output directory for results (defaults to the ckpt directory)")
     p.add_argument("--n-samples", type=int, default=500)
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--amp", action="store_true")
@@ -85,9 +85,9 @@ def parse_args():
 
     # Reconstruction consistency
     p.add_argument("--recon-mask-ratio", type=float, default=0.5,
-                   help="Reconstruction consistency 평가 시 masking ratio")
+                   help="Masking ratio used for reconstruction consistency evaluation")
     p.add_argument("--recon-n-trials", type=int, default=5,
-                   help="Reconstruction consistency 평가 반복 수")
+                   help="Number of repeats for reconstruction consistency evaluation")
 
     # override / fallback
     p.add_argument("--snp-pt-path", type=str, default=None)
@@ -95,7 +95,7 @@ def parse_args():
     p.add_argument("--snp-dnabert-config", type=str, default=None)
     p.add_argument("--snp-from-tf", action="store_true", default=None)
 
-    # 모델 구조 override (ckpt에 args 없을 때)
+    # model architecture override (used when ckpt has no args)
     p.add_argument("--t1-encoder", type=str, default=None,
                    choices=["vit3d", "distanceloss3d", "biomedclip2d", "dinov2_2d"])
     p.add_argument("--pet-encoder", type=str, default=None,
@@ -128,12 +128,12 @@ def _resolve_gene_list(snp_gene_list_arg, snp_pt_path):
     obj = torch.load(snp_pt_path, map_location="cpu")
     gene_order = obj.get("gene_order", [])
     if not gene_order:
-        raise ValueError("pt 파일에 gene_order가 없습니다.")
+        raise ValueError("pt file has no gene_order.")
     return [str(g) for g in gene_order]
 
 
 def _infer_config_from_state_dict(sd: dict) -> dict:
-    """Checkpoint에 args가 없을 때 state_dict에서 모델 설정을 추론."""
+    """Infer model config from state_dict when the checkpoint has no args."""
     cfg = {}
     if "proj.t1.fc1.weight" in sd:
         cfg["embed_dim"] = sd["proj.t1.fc1.weight"].shape[0]
@@ -217,7 +217,7 @@ def build_model_from_ckpt(ckpt_path, device, override_args=None):
         required_paths = ["snp_pt_path", "snp_dnabert_dir", "snp_dnabert_config"]
         for k in required_paths:
             if sa.get(k) is None:
-                raise ValueError(f"ckpt에 args가 없어 --{k.replace('_', '-')} CLI 인자가 필요합니다.")
+                raise ValueError(f"ckpt has no args, so the --{k.replace('_', '-')} CLI argument is required.")
     else:
         if override_args:
             for key in ["snp_pt_path", "snp_dnabert_dir", "snp_dnabert_config", "snp_from_tf"]:
@@ -365,7 +365,7 @@ def build_model_from_ckpt(ckpt_path, device, override_args=None):
 @torch.no_grad()
 def collect_all_features(model, loader, device, amp, hook_layers, n_samples, embed_dim):
     """
-    CLS projection features + raw CLS features + patch tokens 수집.
+    Collect CLS projection features + raw CLS features + patch tokens.
 
     Returns:
         dict with:
@@ -536,12 +536,12 @@ def _infer_grid_shape(n_patches: int, encoder_type: str, img_size: tuple, patch_
 
 def build_adjacency_mask(H: int, W: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    HxW grid 위에서 4-neighbor adjacency mask 생성.
+    Build a 4-neighbor adjacency mask over an HxW grid.
 
     Returns:
-        adj_mask:    (N, N) bool — 상하좌우 인접 쌍
-        nonadj_mask: (N, N) bool — self/adjacent 제외 나머지
-        self_mask:   (N, N) bool — 대각선
+        adj_mask:    (N, N) bool — up/down/left/right adjacent pairs
+        nonadj_mask: (N, N) bool — everything except self/adjacent
+        self_mask:   (N, N) bool — diagonal
     """
     N = H * W
     adj = np.zeros((N, N), dtype=bool)
@@ -563,14 +563,14 @@ def compute_local_consistency_metrics(
     grid_shape: Tuple[int, int],
 ) -> Tuple[dict, np.ndarray]:
     """
-    Patch-level local consistency 분석.
+    Patch-level local consistency analysis.
 
     Per sample:
       1. L2 normalize → Z (N, D)
       2. S = Z @ Z.T → (N, N)
-      3. 누적 → avg_S
+      3. accumulate → avg_S
 
-    마스크 기반 메트릭:
+    Mask-based metrics:
       - adjacent_sim     = avg_S[adj_mask].mean()
       - non_adjacent_sim = avg_S[nonadj_mask].mean()
       - locality_gap     = adjacent_sim - non_adjacent_sim
@@ -622,7 +622,7 @@ def plot_similarity_heatmap(
     out_path: str,
     dpi: int = 150,
 ):
-    """Average cosine similarity matrix + per-patch locality gap 히트맵."""
+    """Average cosine similarity matrix + per-patch locality gap heatmap."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -681,7 +681,7 @@ def compute_reconstruction_consistency(
     model, features: dict, device,
     mask_ratio: float = 0.5, n_trials: int = 5,
 ) -> float:
-    """MAE 전용: CLS masking → 재구성 R². 비-MAE 모델은 NaN."""
+    """MAE only: CLS masking → reconstruction R². Non-MAE models return NaN."""
     if model.latent_mae is None:
         return float("nan")
 
@@ -716,7 +716,7 @@ def compute_local_consistency(
     model, features: dict, info: dict, device,
     out_dir: str, mask_ratio: float = 0.5, n_trials: int = 5, dpi: int = 150,
 ) -> List[dict]:
-    """Local consistency: adjacency-based patch similarity + 히트맵."""
+    """Local consistency: adjacency-based patch similarity + heatmaps."""
     results = []
 
     for mod_name, patches_key, valid_key, enc_key, is_key, ps_key in [

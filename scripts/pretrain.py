@@ -5,19 +5,20 @@ RAMP — Multimodal Self-Supervised Pretraining (label-free)
 ==========================================================
 
 MRI–PET contrastive alignment + masked latent prediction.
-모든 hook layer에서 asymmetric InfoNCE(subject-level alignment)로 cross-modal
-표현을 정렬하고, CrossModalPatchMAE로 masked latent를 예측한다. 진단 label은
-사전학습에 쓰이지 않는다 (val은 linear probe로 모니터링).
+Aligns cross-modal representations with asymmetric InfoNCE (subject-level
+alignment) at every hook layer, and predicts masked latents with
+CrossModalPatchMAE. Diagnostic labels are not used in pretraining
+(val is monitored with a linear probe).
 
 Total Loss = contrastive_total + recon_weight * recon_loss
-  contrastive_total = Σ contrastive_weights[i] * InfoNCE[i]   (전체 hook layers)
+  contrastive_total = Σ contrastive_weights[i] * InfoNCE[i]   (all hook layers)
 
 Loss weighting (--loss-weighting):
-  kendall (기본) : Kendall uncertainty weighting (2 tasks: contrastive, recon)
-  fixed          : contrastive_total + recon_weight * r_loss
-  softplus       : Softplus weighting (2 tasks)
+  kendall (default) : Kendall uncertainty weighting (2 tasks: contrastive, recon)
+  fixed             : contrastive_total + recon_weight * r_loss
+  softplus          : Softplus weighting (2 tasks)
 
-Validation: Linear probe (LogisticRegression)로 representation 품질 모니터링 → early stopping.
+Validation: Linear probe (LogisticRegression) monitors representation quality → early stopping.
 
 Usage:
   python pretrain.py \\
@@ -118,13 +119,13 @@ class SoftplusLossWeighter(nn.Module):
 
 def supcon_forward(model, batch, input_mask=None, recon_branch="cls", patch_mask=None):
     """
-    MultiModalStage2Model의 forward를 분해하여 cls_tokens를 항상 반환.
+    Decompose MultiModalStage2Model's forward so cls_tokens is always returned.
 
-    반환:
+    Returns:
       feats       : contrastive projection features dict
-      cls_tokens  : (B, 3, D) — 항상 반환
+      cls_tokens  : (B, 3, D) — always returned
       recon_tokens: (B, M, D) — reconstruction target
-      mae_pred    : (B, M, D) | None — MAE 복원 출력
+      mae_pred    : (B, M, D) | None — MAE reconstruction output
     """
     return_slices = (recon_branch == "slice")
     t1_out = model.t1_encoder(batch["t1"], return_layers=model.hook_layers,
@@ -145,7 +146,7 @@ def supcon_forward(model, batch, input_mask=None, recon_branch="cls", patch_mask
         if model.snp_contrastive:
             feats[f"snp_L{L}"] = model.proj["snp"](snp_out.cls_feats[i])
 
-    # ── CLS tokens (항상 생성) ──
+    # ── CLS tokens (always generated) ──
     idx_last = len(model.hook_layers) - 1
     cls_list = [t1_out.cls_feats[idx_last], pet_out.cls_feats[idx_last]]
     if model.use_snp:
@@ -267,19 +268,19 @@ def parse_args():
     )
 
     # ================================================================
-    # [1] 데이터
+    # [1] Data
     # ================================================================
     g = p.add_argument_group("Data")
-    g.add_argument("--csv", type=str, required=True, help="학습 CSV")
-    g.add_argument("--val-csv", type=str, default=None, help="검증 CSV. 미지정 시 검증 생략")
-    g.add_argument("--test-csv", type=str, default=None, help="테스트 CSV. 학습 완료 후 best model 평가")
+    g.add_argument("--csv", type=str, required=True, help="training CSV")
+    g.add_argument("--val-csv", type=str, default=None, help="validation CSV. If unset, validation is skipped")
+    g.add_argument("--test-csv", type=str, default=None, help="test CSV. Evaluate best model after training")
     g.add_argument("--t1-col", type=str, default="t1_path")
     g.add_argument("--pet-col", type=str, default="pet_path")
     g.add_argument("--snp-col", type=str, default="snp")
     g.add_argument("--label-col", type=str, default="label")
     g.add_argument("--snp-pt-path", type=str, default=None)
     g.add_argument("--snp-gene-list", type=str, default="",
-                   help="임베딩할 gene 이름 목록(콤마 구분). 비우면 pt의 gene_order 전체 사용")
+                   help="comma-separated list of gene names to embed. If empty, use all of the pt's gene_order")
 
     g.add_argument("--t1-img-size", type=int, nargs=3, default=None)
     g.add_argument("--pet-img-size", type=int, nargs=3, default=None)
@@ -287,7 +288,7 @@ def parse_args():
     g.add_argument("--num-workers", type=int, default=8)
 
     # ================================================================
-    # [2] 런타임
+    # [2] Runtime
     # ================================================================
     g = p.add_argument_group("Runtime")
     g.add_argument("--seed", type=int, default=42)
@@ -298,7 +299,7 @@ def parse_args():
     g.add_argument("--log-dir", type=str, default="./runs_stage2_supcon")
 
     # ================================================================
-    # [3] 학습
+    # [3] Training
     # ================================================================
     g = p.add_argument_group("Training")
     g.add_argument("--lr", type=float, default=1e-4)
@@ -307,7 +308,7 @@ def parse_args():
     g.add_argument("--grad-clip", type=float, default=1.0)
 
     # ================================================================
-    # [4] 모델/SSL
+    # [4] Model / SSL
     # ================================================================
     g = p.add_argument_group("Model / SSL")
     g.add_argument("--hook-layers", type=int, nargs="+", default=[6, 9, 12])
@@ -316,34 +317,34 @@ def parse_args():
     g.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (ViT hidden size)")
     g.add_argument("--mae-depth", type=int, default=4,
-                   help="[deprecated → --mae-enc-depth/--mae-dec-depth] 미지정 시 fallback")
+                   help="[deprecated → --mae-enc-depth/--mae-dec-depth] fallback when unset")
     g.add_argument("--mae-enc-depth", type=int, default=None,
-                   help="LatentMAE encoder depth. 미지정 시 --mae-depth 사용")
+                   help="LatentMAE encoder depth. Falls back to --mae-depth when unset")
     g.add_argument("--mae-dec-depth", type=int, default=None,
-                   help="LatentMAE decoder depth. 미지정 시 --mae-depth 사용")
+                   help="LatentMAE decoder depth. Falls back to --mae-depth when unset")
     g.add_argument("--mae-heads", type=int, default=8, help="LatentMAE attention heads")
     g.add_argument("--mae-type", type=str, default="crossmodal", choices=["latent", "crossmodal"],
                    help="crossmodal (ours): CrossModalPatchMAE (shared enc + split dec). "
                         "latent: LatentMAE (shared enc+dec, ablation).")
     g.add_argument("--mae-dec-heads", type=int, default=None,
-                   help="CrossModalPatchMAE decoder heads (미지정 시 mae-heads)")
+                   help="CrossModalPatchMAE decoder heads (falls back to mae-heads when unset)")
     g.add_argument("--mae-dec-mlp-ratio", type=float, default=None,
                    help="CrossModalPatchMAE decoder FFN ratio")
     g.add_argument("--shared-decoder", action="store_true",
-                   help="CrossModalPatchMAE: T1/PET 동일 decoder (ablation)")
+                   help="CrossModalPatchMAE: shared T1/PET decoder (ablation)")
     g.add_argument("--mae-dec-pos-embed", dest="mae_dec_pos_embed", action="store_true",
-                   help="CrossModalPatchMAE decoder에 sin/cos positional embedding 재주입 (ours, 기본 ON).")
+                   help="Re-inject sin/cos positional embedding into the CrossModalPatchMAE decoder (ours, ON by default).")
     g.add_argument("--no-mae-dec-pos-embed", dest="mae_dec_pos_embed", action="store_false",
-                   help="decoder positional embedding 재주입 비활성화 (ablation)")
+                   help="Disable decoder positional embedding re-injection (ablation)")
     g.set_defaults(mae_dec_pos_embed=True)
     # ── Decoder design ablation (A/B/C) ──
     g.add_argument("--decoder-context", type=str, default="own", choices=["own", "full"],
-                   help="own=각 decoder가 자기 modality subsequence만 (A). "
-                        "full=decoder가 전체 encoded 시퀀스를 봄 (B/C, MultiMAE/CAV-MAE style).")
+                   help="own=each decoder sees only its own modality subsequence (A). "
+                        "full=decoder sees the whole encoded sequence (B/C, MultiMAE/CAV-MAE style).")
     g.add_argument("--decoder-arch", type=str, default="split", choices=["split", "joint"],
-                   help="split=T1/PET 별도 decoder (A/B). joint=단일 decoder + per-modality head (C).")
+                   help="split=separate T1/PET decoders (A/B). joint=single decoder + per-modality head (C).")
     g.add_argument("--dec-mod-embed", action="store_true",
-                   help="decoder 입력에 modality embedding 재주입 (B/C 권장).")
+                   help="Re-inject modality embedding into decoder input (recommended for B/C).")
 
     # masking
     g.add_argument("--synth-missing-prob", type=float, default=0.3)
@@ -354,20 +355,20 @@ def parse_args():
     g.add_argument("--lora-alpha", type=int, default=64)
     g.add_argument("--lora-dropout", type=float, default=0.1)
     g.add_argument("--lora-target", type=str, default="hook", choices=["hook", "all"],
-                   help="LoRA 삽입 범위: 'hook'=hook-layers만, 'all'=전체 블록")
+                   help="LoRA insertion scope: 'hook'=hook-layers only, 'all'=all blocks")
     g.add_argument("--freeze-encoder", type=str, nargs="+", default=[],
                    choices=["t1", "pet", "snp"])
     g.add_argument("--contrastive-weights", type=float, nargs="+", default=[1.0, 2.0, 4.0])
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
-                   help="LatentMAE를 생성하지 않고 contrastive + SupCon만 사용")
+                   help="Do not build LatentMAE; use only contrastive + SupCon")
     g.add_argument("--detach-recon-target", dest="detach_recon_target", action="store_true",
-                   help="reconstruction target에 stop-gradient 적용 (ours, 기본 ON). representation collapse 방지.")
+                   help="Apply stop-gradient to the reconstruction target (ours, ON by default). Prevents representation collapse.")
     g.add_argument("--no-detach-recon-target", dest="detach_recon_target", action="store_false",
-                   help="stop-gradient 비활성화 (Non-Detach ablation)")
+                   help="Disable stop-gradient (Non-Detach ablation)")
     g.set_defaults(detach_recon_target=True)
     g.add_argument("--no-snp", action="store_true",
-                   help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
+                   help="Remove the SNP modality entirely. Train as a 2-modality (T1+PET) model. SNP-related args not needed.")
 
     # mask schedule
     g.add_argument("--mask-start", type=float, default=0.50)
@@ -376,8 +377,8 @@ def parse_args():
     g.add_argument("--warmup-epochs", type=int, default=5)
 
     g.add_argument("--recon-branch", type=str, default="patch", choices=["cls", "patch", "slice", "raw"],
-                   help="cls: CLS dimension-wise 복원. patch: averaged patch token-wise. "
-                        "slice: per-slice(B*D) token-wise. raw: per-slice raw pixel 복원.")
+                   help="cls: CLS dimension-wise reconstruction. patch: averaged patch token-wise. "
+                        "slice: per-slice(B*D) token-wise. raw: per-slice raw pixel reconstruction.")
 
     # ================================================================
     # [5] Encoder / Checkpoint
@@ -397,7 +398,7 @@ def parse_args():
     g.add_argument("--biomedclip-model-name", type=str,
                    default="hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224")
     g.add_argument("--dinov2-model-name", type=str, default="facebook/dinov2-base",
-                   help="DINOv2 HuggingFace model name (dinov2_2d encoder 사용 시)")
+                   help="DINOv2 HuggingFace model name (when using the dinov2_2d encoder)")
 
     # SNP
     g.add_argument("--snp-max-gene-len", type=int, default=128)
@@ -416,19 +417,19 @@ def parse_args():
     # ================================================================
     g = p.add_argument_group("Loss Weighting")
     g.add_argument("--patience", type=int, default=10,
-                   help="Early stopping patience (val-csv 미지정 시 비활성)")
+                   help="Early stopping patience (disabled when val-csv is unset)")
     g.add_argument(
         "--loss-weighting", type=str, default="kendall",
         choices=["fixed", "kendall", "softplus"],
         help=(
-            "loss weight 전략. "
+            "loss weighting strategy. "
             "fixed: contrastive_total + recon_weight * r_loss. "
-            "kendall: Kendall (CVPR 2018) 자동 학습 (2 tasks: contrastive, recon). "
-            "softplus: softplus 기반 자동 학습 (2 tasks)."
+            "kendall: Kendall (CVPR 2018) learned weighting (2 tasks: contrastive, recon). "
+            "softplus: softplus-based learned weighting (2 tasks)."
         ),
     )
     g.add_argument("--softplus-reg", type=float, default=0.01,
-                   help="softplus weighter의 inverse regularizer 계수")
+                   help="inverse regularizer coefficient for the softplus weighter")
 
     # ================================================================
     # [7] Checkpoint / Visualization
@@ -436,11 +437,11 @@ def parse_args():
     g = p.add_argument_group("Checkpoint / Vis")
     g.add_argument("--checkpoint-interval", type=int, default=50)
     g.add_argument("--resume", type=str, default=None,
-                   help="이어 학습할 체크포인트 경로")
+                   help="checkpoint path to resume training from")
     g.add_argument("--vis-interval", type=int, default=10,
-                   help="SSL visualization + linear probe 주기 (0이면 비활성화)")
+                   help="SSL visualization + linear probe interval (0 disables)")
     g.add_argument("--grad-ckp", action="store_true",
-                   help="encoder gradient checkpointing (메모리 절약)")
+                   help="encoder gradient checkpointing (saves memory)")
 
     args = p.parse_args()
 
@@ -452,12 +453,12 @@ def parse_args():
 
     if len(args.contrastive_weights) != len(args.hook_layers):
         raise ValueError(
-            f"--contrastive-weights 길이({len(args.contrastive_weights)})가 "
-            f"--hook-layers 길이({len(args.hook_layers)})와 다릅니다."
+            f"--contrastive-weights length ({len(args.contrastive_weights)}) "
+            f"differs from --hook-layers length ({len(args.hook_layers)})."
         )
 
     if len(args.hook_layers) < 1:
-        raise ValueError("--hook-layers에 최소 1개 layer가 필요합니다.")
+        raise ValueError("--hook-layers requires at least 1 layer.")
 
     if not args.no_snp:
         for arg_name in ("snp_pt_path", "snp_lstm_ckpt", "snp_dnabert_dir", "snp_dnabert_config"):
@@ -482,11 +483,11 @@ def _resolve_gene_list(snp_gene_list_arg: str, snp_pt_path: str):
     if gene_list:
         return gene_list
     if not snp_pt_path or not os.path.isfile(snp_pt_path):
-        raise ValueError("--snp-gene-list가 비어 있고 --snp-pt-path도 없습니다.")
+        raise ValueError("--snp-gene-list is empty and --snp-pt-path is missing.")
     obj = torch.load(snp_pt_path, map_location="cpu")
     gene_order = obj.get("gene_order", [])
     if not gene_order:
-        raise ValueError("--snp-gene-list가 비어 있고 pt 파일에 gene_order도 없습니다.")
+        raise ValueError("--snp-gene-list is empty and the pt file has no gene_order.")
     return [str(g) for g in gene_order]
 
 
@@ -530,7 +531,7 @@ def main():
     )
 
     # ─────────────────────────────────────────
-    # 데이터 로더
+    # Data loaders
     # ─────────────────────────────────────────
     xform = build_monai_transforms(
         t1_img_size=args.t1_img_size,
@@ -569,7 +570,7 @@ def main():
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
     )
 
-    # warmup 전용 loader: CrossModalMAE/no-snp → T1+PET만, 그 외 → 전체 모달리티
+    # warmup-only loader: CrossModalMAE/no-snp → T1+PET only, otherwise → all modalities
     if args.no_snp or args.mae_type == "crossmodal":
         full_modal_indices = train_ds.get_imaging_full_indices()
         logger.info(
@@ -588,7 +589,7 @@ def main():
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
     )
 
-    # linear probe용 loader (full-modal only, 순서 고정)
+    # loader for linear probe (full-modal only, fixed order)
     probe_train_loader = DataLoader(
         train_ds, batch_size=args.batch_size,
         sampler=SubsetRandomSampler(full_modal_indices),
@@ -612,7 +613,7 @@ def main():
         )
 
     # ─────────────────────────────────────────
-    # 모델 구성
+    # Model construction
     # ─────────────────────────────────────────
     if args.t1_encoder == "distanceloss3d":
         t1_enc = ImageEncoderDistanceLoss3D(
@@ -663,7 +664,7 @@ def main():
             num_genes=num_genes,
         )
 
-    # pretrained 로드
+    # load pretrained
     if args.t1_encoder not in ("distanceloss3d", "biomedclip2d", "dinov2_2d"):
         load_pretrained(t1_enc, args.t1_ckpt, strict=False, key=None)
     if args.pet_encoder not in ("biomedclip2d", "dinov2_2d"):
@@ -672,23 +673,23 @@ def main():
     if args.grad_ckp:
         t1_enc.enable_grad_checkpointing()
         pet_enc.enable_grad_checkpointing()
-        logger.info("Gradient checkpointing 활성화 (T1, PET encoder blocks)")
+        logger.info("Gradient checkpointing enabled (T1, PET encoder blocks)")
 
     # ── LoRA ──
     frozen_encs = set(args.freeze_encoder)
-    logger.info(f"완전 freeze encoder: {sorted(frozen_encs) if frozen_encs else '없음'}")
+    logger.info(f"Fully frozen encoders: {sorted(frozen_encs) if frozen_encs else 'none'}")
 
     freeze_all_params(t1_enc)
     freeze_all_params(pet_enc)
 
-    # LoRA 삽입 대상 결정
+    # determine LoRA insertion targets
     if args.lora_target == "all":
         n_blocks = len(t1_enc.vit.blocks)
         lora_layers_1based = list(range(1, n_blocks + 1))
     else:
         lora_layers_1based = list(args.hook_layers)
     lora_indices = [L - 1 for L in lora_layers_1based]
-    logger.info(f"LoRA target={args.lora_target} → 삽입 레이어(1-based): {lora_layers_1based}")
+    logger.info(f"LoRA target={args.lora_target} → insertion layers (1-based): {lora_layers_1based}")
 
     for idx in lora_indices:
         if "t1" not in frozen_encs:
@@ -727,7 +728,7 @@ def main():
                 dim=args.embed_dim, t1_patch_size=_get_2d_ps(t1_enc),
                 pet_patch_size=_get_2d_ps(pet_enc), in_chans=1,
             )
-            logger.info("RawPixelMAE 생성 (raw pixel reconstruction)")
+            logger.info("Built RawPixelMAE (raw pixel reconstruction)")
         elif args.mae_type == "crossmodal":
             from ramp.models.cross_modal_mae import CrossModalPatchMAE
             num_mod = 2 if args.no_snp else 3
@@ -746,7 +747,7 @@ def main():
                 dec_mod_embed=args.dec_mod_embed,
             )
             logger.info(
-                f"CrossModalPatchMAE 생성 | enc={args.mae_enc_depth or args.mae_depth}  "
+                f"Built CrossModalPatchMAE | enc={args.mae_enc_depth or args.mae_depth}  "
                 f"dec={args.mae_dec_depth or args.mae_depth}  mod={num_mod}  "
                 f"dec_pos_embed={args.mae_dec_pos_embed}  "
                 f"context={args.decoder_context}  arch={args.decoder_arch}  "
@@ -760,7 +761,7 @@ def main():
                 heads=args.mae_heads,
             )
     else:
-        logger.info("--no-recon 모드: contrastive + SupCon만 사용")
+        logger.info("--no-recon mode: using only contrastive + SupCon")
 
     model = MultiModalStage2Model(
         t1_encoder=t1_enc, pet_encoder=pet_enc, snp_encoder=snp_enc,
@@ -803,7 +804,7 @@ def main():
     n_model_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_weighter_params = sum(p.numel() for p in loss_weighter.parameters()) if loss_weighter else 0
     logger.info(
-        f"학습 파라미터 | model: {n_model_params:,}  "
+        f"Trainable params | model: {n_model_params:,}  "
         f"weighter: {n_weighter_params:,}  total: {n_model_params + n_weighter_params:,}"
     )
 
@@ -819,7 +820,7 @@ def main():
     writer = SummaryWriter(log_dir=tb_dir)
     logger.info(f"TensorBoard → {tb_dir}")
 
-    # Stage2Trainer (mask 생성 + visualization 유틸)
+    # Stage2Trainer (mask generation + visualization utilities)
     mask_helper = Stage2Trainer(
         logger=logger, device=device, amp=args.amp, grad_clip_norm=args.grad_clip,
         hook_layers=args.hook_layers, temperature=args.temperature,
@@ -844,7 +845,7 @@ def main():
     best_loss = float("inf")
     if args.resume:
         if not os.path.isfile(args.resume):
-            raise FileNotFoundError(f"--resume 파일 없음: {args.resume}")
+            raise FileNotFoundError(f"--resume file not found: {args.resume}")
         ckpt = torch.load(args.resume, map_location="cpu")
         model.load_state_dict(ckpt["model"])
         if "loss_weighter" in ckpt and loss_weighter is not None:
@@ -860,7 +861,7 @@ def main():
         best_loss = ckpt.get("best_loss", float("inf"))
         patience_counter = ckpt.get("patience_counter", 0)
         logger.info(
-            f"[resume] epoch {ckpt['epoch']} 로드 → start_epoch={start_epoch}, "
+            f"[resume] loaded epoch {ckpt['epoch']} → start_epoch={start_epoch}, "
             f"best_auc={best_auc:.4f}, best_acc={best_acc:.4f}, best_loss={best_loss:.4f}"
         )
         del ckpt
@@ -905,19 +906,19 @@ def main():
     use_crossmodal_mae = (cross_modal_mae is not None)
 
     # ─────────────────────────────────────────
-    # 학습 루프
+    # Training loop
     # ─────────────────────────────────────────
     for epoch in range(start_epoch, args.epochs):
         model.train()
 
-        # CrossModalPatchMAE: warmup 동안 cross-modal attention 차단
+        # CrossModalPatchMAE: block cross-modal attention during warmup
         if use_crossmodal_mae:
             _cm = (epoch >= args.warmup_epochs)
             if hasattr(model, 'cross_modal_mae') and model.cross_modal_mae is not None:
                 model.cross_modal_mae._cross_modal_flag = _cm
             mask_helper.cross_modal = _cm
             if epoch == args.warmup_epochs:
-                logger.info("★ Cross-modal attention 활성화 (warmup 종료)")
+                logger.info("★ Cross-modal attention enabled (warmup ended)")
 
         current_loader = warmup_loader if epoch < args.warmup_epochs else train_loader
         n_steps = len(current_loader)
@@ -938,13 +939,13 @@ def main():
 
             B = batch["t1"].size(0)
 
-            # --no-snp: dummy SNP fields 주입
+            # --no-snp: inject dummy SNP fields
             if args.no_snp:
                 batch.setdefault("missing_snp", torch.zeros(B, dtype=torch.bool, device=device))
                 batch.setdefault("snp_input_ids", torch.zeros(B, 0, dtype=torch.long, device=device))
                 batch.setdefault("snp_attention_mask", torch.zeros(B, 0, dtype=torch.long, device=device))
 
-            # ── mask 생성 ──
+            # ── mask generation ──
             if use_recon:
                 if recon_branch == "raw":
                     t1_in, pet_in, t1_loss, pet_loss, synth_full, ratio = \
@@ -981,7 +982,7 @@ def main():
                         recon_tokens = cls_tokens
                         mae_pred = None
                     elif use_crossmodal_mae:
-                        # CrossModalPatchMAE: model.forward() 경유 (4-value return)
+                        # CrossModalPatchMAE: via model.forward() (4-value return)
                         _cm = getattr(mask_helper, "cross_modal", True)
                         if recon_branch in ("patch", "slice"):
                             feats, recon_tokens, mae_pred, loss_mask = model(
@@ -1093,7 +1094,7 @@ def main():
 
         scheduler.step()
 
-        # ── Epoch 집계 ──
+        # ── Epoch aggregation ──
         avg_loss = total_loss / max(1, processed_steps)
         avg_c = total_c_loss / max(1, processed_steps)
         avg_sc = total_supcon_loss / max(1, processed_steps)
@@ -1160,7 +1161,7 @@ def main():
                 if writer is not None:
                     writer.add_scalar("epoch/best_probe_acc", best_acc, epoch)
 
-            # early stopping: AUC 기준
+            # early stopping: based on AUC
             if improved:
                 patience_counter = 0
             else:
@@ -1172,7 +1173,7 @@ def main():
                     )
                     break
         elif val_loader is None:
-            # val 없으면 train loss 기준
+            # no val → use train loss
             if avg_loss < best_loss:
                 best_loss = avg_loss
                 torch.save(_build_ckpt(epoch), best_ckpt_path)
@@ -1185,7 +1186,7 @@ def main():
             torch.save(_build_ckpt(epoch), ckpt_path)
             logger.info(f"  ckpt → {ckpt_path}")
 
-        # ── Latest checkpoint (매 epoch 덮어쓰기) ──
+        # ── Latest checkpoint (overwritten every epoch) ──
         torch.save(_build_ckpt(epoch), latest_ckpt_path)
 
         # ── SSL Visualization ──
@@ -1197,7 +1198,7 @@ def main():
         writer.flush()
 
     # ─────────────────────────────────────────
-    # 마지막 checkpoint
+    # Final checkpoint
     # ─────────────────────────────────────────
     last_path = os.path.join(args.out_dir, "last_stage2_supcon.pt")
     torch.save(_build_ckpt(epoch), last_path)
@@ -1207,19 +1208,19 @@ def main():
         logger.info(f"Best probe_auc={best_auc:.4f}  Best probe_acc={best_acc:.4f}")
 
     # ─────────────────────────────────────────
-    # Test set 평가 (linear probe)
+    # Test set evaluation (linear probe)
     # ─────────────────────────────────────────
     if test_loader is not None:
         results = {}
 
         for ckpt_name, ckpt_path in [("best_auc", best_auc_ckpt_path), ("best_acc", best_acc_ckpt_path)]:
             if not os.path.isfile(ckpt_path):
-                logger.info(f"Test: {ckpt_name} checkpoint 없음 — 건너뜀")
+                logger.info(f"Test: {ckpt_name} checkpoint not found — skipping")
                 continue
 
             best_state = torch.load(ckpt_path, map_location=device)
             model.load_state_dict(best_state["model"])
-            logger.info(f"Test [{ckpt_name}]: epoch={best_state.get('epoch', '?')} 로드")
+            logger.info(f"Test [{ckpt_name}]: loaded epoch={best_state.get('epoch', '?')}")
 
             test_acc, test_auc, test_f1 = evaluate_linear_probe(
                 model, probe_train_loader, test_loader, device, args.amp, args.hook_layers,
@@ -1237,7 +1238,7 @@ def main():
             result_path = os.path.join(args.out_dir, "test_result.json")
             with open(result_path, "w") as f:
                 json.dump(results, f, indent=2)
-            logger.info(f"Test 결과 → {result_path}")
+            logger.info(f"Test results → {result_path}")
 
     writer.close()
 

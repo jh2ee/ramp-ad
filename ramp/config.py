@@ -27,7 +27,7 @@ class OptimConfig:
 
 @dataclass
 class ModelConfig:
-    # ViT-Base(12L, 768H, 12 heads) 기본값
+    # ViT-Base (12L, 768H, 12 heads) defaults
     vit_in_chans: int = 1
     vit_patch_size: Tuple[int, int, int] = (16, 16, 16)
     vit_embed_dim: int = 768
@@ -35,28 +35,28 @@ class ModelConfig:
     vit_num_heads: int = 12
     vit_mlp_ratio: float = 4.0
 
-    # 텍스트(BERT) 기본값
+    # Text (BERT) defaults
     bert_name: str = "bert-base-uncased"
     max_text_len: int = 256
 
-    # 멀티레이어 feature 사용(6/9/12)
+    # Use multi-layer features (6/9/12)
     hook_layers: List[int] = (6, 9, 12)
 
     # contrastive temperature
     temperature: float = 0.07
     proj_dim: int = 256  # contrastive projection dim
 
-    # latent-MAE 설정(모달리티 토큰 3개만 다룸)
+    # latent-MAE settings (handles only the 3 modality tokens)
     latent_mae_dim: int = 768
     latent_mae_depth: int = 4
     latent_mae_heads: int = 8
     latent_mask_ratio: float = 0.3
 
-    # stage2: warmup 이후 synthetic missing(모달리티 통째 full mask)
-    synth_missing_prob: float = 0.3  # 각 샘플마다 확률적으로 1개 모달리티를 full mask
+    # stage2: synthetic missing after warmup (full mask of an entire modality)
+    synth_missing_prob: float = 0.3  # probabilistically full-mask 1 modality per sample
     synth_missing_warmup_epochs: int = 5
 
-    # SNP contrastive: True이면 SNP encoder에 projection + LoRA를 붙여 pair 포함
+    # SNP contrastive: if True, attach projection + LoRA to the SNP encoder and include the pair
     snp_contrastive: bool = False
 
     # LoRA
@@ -74,7 +74,7 @@ class RuntimeConfig:
     save_every: int = 1
     resume: Optional[str] = None
 
-    # 체크포인트 (pretrained)
+    # checkpoints (pretrained)
     t1_ckpt: Optional[str] = None
     pet_ckpt: Optional[str] = None
     snp_ckpt: Optional[str] = None
@@ -82,7 +82,7 @@ class RuntimeConfig:
 
 @dataclass
 class Stage1PretrainConfig:
-    """Stage 1 SSL Pretrain (MIM + MLM) 설정."""
+    """Stage 1 SSL Pretrain (MIM + MLM) settings."""
     # MIM (image)
     mask_ratio: float = 0.75
     mim_pet: bool = False
@@ -90,7 +90,7 @@ class Stage1PretrainConfig:
     # MLM (text)
     mlm_prob: float = 0.15
     w_mlm: float = 1.0
-    # 공통
+    # common
     lr: float = 1e-4
     weight_decay: float = 0.05
     epochs: int = 50

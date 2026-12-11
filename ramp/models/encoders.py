@@ -1,9 +1,9 @@
 # ramp/models/encoders.py
 # -*- coding: utf-8 -*-
 """
-멀티모달 인코더: 3D-ViT (이미지), BERT base (텍스트).
-- ImageEncoderViT3D: ViT3D (vit3d.py) 기반, 3D 볼륨 → multi-layer CLS 임베딩.
-- TextEncoderBERT: HuggingFace BertModel (bert-base-uncased) 기반, output_hidden_states로 layer별 CLS.
+Multimodal encoders: 3D-ViT (image), BERT base (text).
+- ImageEncoderViT3D: based on ViT3D (vit3d.py), 3D volume -> multi-layer CLS embeddings.
+- TextEncoderBERT: based on HuggingFace BertModel (bert-base-uncased), per-layer CLS via output_hidden_states.
 """
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -20,14 +20,14 @@ from monai.networks.nets import ViT
 @dataclass
 class EncoderMultiLayerOutput:
     """
-    layer별 CLS 임베딩들을 담는 구조체.
-    layers:              요청한 레이어 번호(1-based)
+    Container for per-layer CLS embeddings.
+    layers:              requested layer numbers (1-based)
     cls_feats:           (len(layers), B, D)
-    last_hidden:         (B, 1+N, D) - 최종 토큰 전체 (slice 평균)
-    patch_hidden:        (B, 1+N, D) or None - return_patch_at 레이어 토큰 (slice 평균, detached)
-    patch_hidden_slices: (B*D, N, D) or None - return_patch_at 레이어 토큰 (slice별, detached). LatentMAE/PatchFeatureMAE slice 복원 target용
-    last_hidden_slices:  (B*D, N, D) or None - 최종 레이어 토큰 (slice별, NOT detached). slice 복원 decoder input용
-    num_slices:          D — 슬라이스 수 (2D 인코더에서만 의미 있음, 3D는 1)
+    last_hidden:         (B, 1+N, D) - all final tokens (slice-averaged)
+    patch_hidden:        (B, 1+N, D) or None - return_patch_at layer tokens (slice-averaged, detached)
+    patch_hidden_slices: (B*D, N, D) or None - return_patch_at layer tokens (per-slice, detached). Used as slice reconstruction target for LatentMAE/PatchFeatureMAE
+    last_hidden_slices:  (B*D, N, D) or None - final layer tokens (per-slice, NOT detached). Used as slice reconstruction decoder input
+    num_slices:          D — number of slices (only meaningful for 2D encoders, 1 for 3D)
     """
     layers: List[int]
     cls_feats: torch.Tensor
@@ -39,8 +39,8 @@ class EncoderMultiLayerOutput:
 
 class ImageEncoderViT3D(nn.Module):
     """
-    T1/PET용 3D ViT 인코더 래퍼.
-    - return_layers=[6,9,12]의 CLS 토큰 임베딩을 뽑아줌
+    3D ViT encoder wrapper for T1/PET.
+    - Extracts CLS token embeddings at return_layers=[6,9,12]
     """
     def __init__(
         self,
@@ -70,11 +70,11 @@ class ImageEncoderViT3D(nn.Module):
                 return_patch_at: Optional[int] = None,
                 return_slices: bool = False):
         """
-        return_layers: 1-based 인덱스(예: 6,9,12)
-        return_patch_at: 해당 레이어의 전체 patch 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
-        return_slices: 3D ViT는 slice 개념이 없어 무시 (biomedclip2d 호환용)
+        return_layers: 1-based indices (e.g. 6,9,12)
+        return_patch_at: return all patch tokens of this layer as patch_hidden (for PatchFeatureMAE)
+        return_slices: ignored since 3D ViT has no slice concept (for biomedclip2d compatibility)
         """
-        last, hiddens = self.vit(x, return_hidden_states=True)  # hiddens: depth개의 리스트, 각 (B,N,D)
+        last, hiddens = self.vit(x, return_hidden_states=True)  # hiddens: list of depth entries, each (B,N,D)
 
         cls_list = []
         for L in return_layers:
@@ -96,11 +96,11 @@ class ImageEncoderViT3D(nn.Module):
 
 class ImageEncoderDistanceLoss3D(nn.Module):
     """
-    T1용 distanceloss.py(MAECLS) backbone을 adclip stage2용 encoder 포맷으로 래핑.
+    Wraps the distanceloss.py (MAECLS) backbone for T1 into the adclip stage2 encoder format.
 
-    - distanceloss.py는 model_S/model_T(EMA)까지 학습하고, ckpt를 {"model_S":..., "model_T":...} 형태로 저장.
-    - stage2는 encoder로부터 (K,B,D)=cls_feats와 (B,1+N,D)=last_hidden을 요구함.
-    - LoRA 주입/patch 마스킹 호환을 위해 encoder.vit.pos_embed와 vit.blocks를 제공.
+    - distanceloss.py trains model_S/model_T(EMA) and saves ckpt as {"model_S":..., "model_T":...}.
+    - stage2 requires (K,B,D)=cls_feats and (B,1+N,D)=last_hidden from the encoder.
+    - Exposes encoder.vit.pos_embed and vit.blocks for LoRA injection / patch masking compatibility.
     """
 
     def __init__(
@@ -116,8 +116,8 @@ class ImageEncoderDistanceLoss3D(nn.Module):
     ):
         super().__init__()
 
-        # distanceloss.py의 MaskedViT 생성/파라미터 초기화 로직을 동일하게 맞춤
-        # pos_embed="conv" 필수: distanceloss.py MaskedViT와 동일한 아키텍처 (patch_embedding.position_embeddings 없음)
+        # Match distanceloss.py's MaskedViT construction / parameter initialization exactly
+        # pos_embed="conv" is required: same architecture as distanceloss.py MaskedViT (no patch_embedding.position_embeddings)
         self.vit = ViT(
             in_channels=1,
             img_size=img_size,
@@ -130,7 +130,7 @@ class ImageEncoderDistanceLoss3D(nn.Module):
             classification=False,
         )
 
-        # MaskedViT에서 추가/override하는 토큰 파라미터들
+        # Token parameters added/overridden by MaskedViT
         d = int(hidden_size)
         self.vit.mask_token = nn.Parameter(torch.zeros(1, 1, d))
         self.vit.cls_token = nn.Parameter(torch.zeros(1, 1, d))
@@ -139,9 +139,9 @@ class ImageEncoderDistanceLoss3D(nn.Module):
         nn.init.trunc_normal_(self.vit.cls_token, std=0.02)
         nn.init.trunc_normal_(self.vit.cls_pos_embedding, std=0.02)
 
-        # stage2_trainer에서 patch 길이 계산을 위해 vit.pos_embed.size(1)를 참조함.
-        # monai.ViT(pos_embed="conv")는 pos_embed 파라미터를 제공하지 않을 수 있으므로
-        # token count 계산용 더미 텐서를 제공.
+        # stage2_trainer references vit.pos_embed.size(1) to compute patch length.
+        # monai.ViT(pos_embed="conv") may not provide a pos_embed parameter, so
+        # provide a dummy tensor for token count computation.
         nH = int(img_size[0] // patch_size[0])
         nW = int(img_size[1] // patch_size[1])
         nD = int(img_size[2] // patch_size[2])
@@ -168,7 +168,7 @@ class ImageEncoderDistanceLoss3D(nn.Module):
 
     def load_distanceloss_checkpoint(self, ckpt_path: str, ckpt_which: str = "auto"):
         """
-        distanceloss.py 저장 포맷(latest.pth/epxxxx.pth)에서 backbone만 안전 로드.
+        Safely load only the backbone from distanceloss.py save format (latest.pth/epxxxx.pth).
         """
         print(f"[ImageEncoderDistanceLoss3D] Loading checkpoint: {ckpt_path}")
         ckpt = torch.load(ckpt_path, map_location="cpu")
@@ -182,7 +182,7 @@ class ImageEncoderDistanceLoss3D(nn.Module):
         else:
             model_sd = ckpt.get("model_T", None) or ckpt.get("model_S", None)
 
-        # fallback: distanceloss가 state_dict을 직접 저장했을 수도 있음
+        # fallback: distanceloss may have saved the state_dict directly
         if model_sd is None:
             model_sd = ckpt.get("state_dict", None) or ckpt.get("model_state_dict", None)
         if model_sd is None:
@@ -194,17 +194,17 @@ class ImageEncoderDistanceLoss3D(nn.Module):
         # MAECLS state_dict: backbone.* / proj.* / pred.* / spa_proj.* ...
         backbone_sd = {k[len("backbone.") :]: v for k, v in model_sd.items() if k.startswith("backbone.")}
         if len(backbone_sd) == 0:
-            # 혹시 prefix가 다른 경우를 대비
+            # In case the prefix differs
             backbone_sd = {k: v for k, v in model_sd.items() if ("backbone." in k) and k.startswith("backbone.")}
 
         if len(backbone_sd) == 0:
             raise ValueError("Could not find backbone.* keys in distanceloss checkpoint")
 
-        # distanceloss.py의 MaskedViT는 MONAI ViT 위에 cls_token을 직접 속성으로 추가하므로
-        # 체크포인트에 backbone.cls_token(직접 속성)과
-        # backbone.patch_embedding.cls_token(MONAI ViT 내부) 두 키가 공존할 수 있음.
-        # 우리 모델은 self.vit.cls_token(직접 속성)만 갖고 있으므로
-        # patch_embedding.cls_token은 불필요한 unexpected key → 제거
+        # distanceloss.py's MaskedViT adds cls_token as a direct attribute on top of MONAI ViT,
+        # so the checkpoint may contain both backbone.cls_token (direct attribute) and
+        # backbone.patch_embedding.cls_token (internal to MONAI ViT).
+        # Our model only has self.vit.cls_token (direct attribute), so
+        # patch_embedding.cls_token is an unnecessary unexpected key -> remove it
         backbone_sd.pop("patch_embedding.cls_token", None)
 
         missing, unexpected = self.vit.load_state_dict(backbone_sd, strict=False)
@@ -220,13 +220,13 @@ class ImageEncoderDistanceLoss3D(nn.Module):
                 return_patch_at: Optional[int] = None):
         """
         x: (B, C, H, W, D)
-        return_layers:   1-based block index (예: 6/9/12)
-        return_patch_at: 해당 레이어의 전체 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
-                         norm은 미적용 (중간 레이어는 raw tokens 반환)
+        return_layers:   1-based block index (e.g. 6/9/12)
+        return_patch_at: return all tokens of this layer as patch_hidden (for PatchFeatureMAE)
+                         norm is not applied (intermediate layers return raw tokens)
         """
         B = x.size(0)
 
-        # distanceloss.py의 teacher path와 동일하게 "마스킹 없이" 토큰 구성
+        # Build tokens "without masking", same as distanceloss.py's teacher path
         p = self.vit.patch_embedding(x)  # (B, N, D)
         cls_tok = (self.vit.cls_token + self.vit.cls_pos_embedding).expand(B, 1, -1)  # (B,1,D)
         tokens = torch.cat([cls_tok, p], dim=1)  # (B,1+N,D)
@@ -243,16 +243,16 @@ class ImageEncoderDistanceLoss3D(nn.Module):
             if i in want:
                 cls_map[i] = tokens[:, 0, :]  # (B,D)
             if return_patch_at is not None and i == return_patch_at:
-                # raw tokens (no norm) — 최종 norm은 마지막 레이어에만 의미 있음
+                # raw tokens (no norm) — final norm is only meaningful for the last layer
                 patch_hidden = tokens.detach().clone()  # (B, 1+N, D), stop_gradient
 
-        # distanceloss.py MaskedViT.forward_encoder와 동일하게 norm 적용
-        # norm 후 last_hidden 구성, 최종 레이어 CLS도 norm 적용값으로 교체
+        # Apply norm the same way as distanceloss.py MaskedViT.forward_encoder
+        # Build last_hidden after norm, and replace the final layer CLS with the normed value too
         if hasattr(self.vit, "norm") and self.vit.norm is not None:
             last_hidden = self.vit.norm(tokens)
             max_layer = max(return_layers)
             if max_layer in cls_map:
-                cls_map[max_layer] = last_hidden[:, 0, :]  # (B,D), norm 적용
+                cls_map[max_layer] = last_hidden[:, 0, :]  # (B,D), norm applied
         else:
             last_hidden = tokens
 
@@ -264,11 +264,11 @@ class ImageEncoderDistanceLoss3D(nn.Module):
 
 class ImageEncoderBioMedCLIP2D(nn.Module):
     """
-    PET용 BioMedCLIP 2D ViT trunk 기반 인코더.
-    - 입력: (B,C,D,H,W) 3D 볼륨 -> 2D slice로 펼쳐 ViT에 통과
-    - layer별 CLS를 slice 평균 후 반환 (return_layers는 1-based)
-    - last_hidden은 최종 layer token을 slice 평균해서 (B, 1+N, D)
-    - ckpt 로딩은 biomedclip 분류 코드와 동일하게 "안전 로드" (LoRA/base_layer 키는 스킵)
+    BioMedCLIP 2D ViT trunk based encoder for PET.
+    - Input: (B,C,D,H,W) 3D volume -> unrolled into 2D slices and passed through ViT
+    - Per-layer CLS returned after slice averaging (return_layers is 1-based)
+    - last_hidden is the final layer tokens slice-averaged to (B, 1+N, D)
+    - ckpt loading is a "safe load" identical to the biomedclip classification code (LoRA/base_layer keys skipped)
     """
     def __init__(
         self,
@@ -311,7 +311,7 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
         self.use_grad_ckpt = False
 
         if ckpt_path is not None:
-            # biomedclip 분류 코드와 동일한 로더 사용
+            # Use the same loader as the biomedclip classification code
             self.load_pretrained_weights(self.vit, ckpt_path, strict=False)
 
     def enable_grad_checkpointing(self):
@@ -333,21 +333,21 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
         pos = pos.permute(0, 2, 3, 1).reshape(1, gs_new * gs_new, C)
         return torch.cat([cls_tok, pos], dim=1)
 
-    # ===== 아래 로딩 로직은 @biomedclip/models/biomedclip_encoder_2d.py 와 "동일"하게 유지 =====
+    # ===== The loading logic below is kept "identical" to @biomedclip/models/biomedclip_encoder_2d.py =====
     def _normalize_key_for_trunk(self, k: str) -> str:
         """
-        다양한 체크포인트 prefix/래핑을 제거하여 현재 trunk 기준의 키로 정규화.
+        Strip various checkpoint prefixes/wrappings to normalize keys to the current trunk.
         """
         prefixes = [
-            "base_model.model.",        # PEFT 래핑
-            "visual.trunk.",            # open_clip 내부에서 visual.trunk까지 저장된 경우
-            "model.visual.trunk.",      # 다른 스크립트에서 저장한 경우
-            "model.",                   # 일반적인 model.*
-            "trunk.",                   # trunk.* 로 저장한 경우
-            "encoder.",                 # SSL 쪽에서 encoder.* 로 저장한 경우
-            "fmodel.",                  # 래퍼 모듈
-            "module.",                  # DDP/DP 래핑
-            "visual.",                  # visual.* 만 남은 경우
+            "base_model.model.",        # PEFT wrapping
+            "visual.trunk.",            # saved down to visual.trunk inside open_clip
+            "model.visual.trunk.",      # saved by a different script
+            "model.",                   # generic model.*
+            "trunk.",                   # saved as trunk.*
+            "encoder.",                 # saved as encoder.* on the SSL side
+            "fmodel.",                  # wrapper module
+            "module.",                  # DDP/DP wrapping
+            "visual.",                  # only visual.* remaining
         ]
         for p in prefixes:
             if k.startswith(p):
@@ -356,7 +356,7 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
 
     def _split_qkv_tensor_to_qkv(self, tensor: torch.Tensor, attn: nn.Module, with_bias: bool):
         """
-        ckpt가 attn.qkv.* 로 저장되어 있을 때, 현재 모델(attn.q/k/v)에 맞게 분할해 주는 유틸.
+        Utility to split a ckpt stored as attn.qkv.* into the current model's attn.q/k/v.
         """
         C = attn.q.out_features + attn.k.out_features + attn.v.out_features
         assert C % 3 == 0, "qkv out_features must be divisible by 3"
@@ -377,17 +377,17 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
 
     def load_pretrained_weights(self, trunk: nn.Module, load_path: str, strict: bool = False):
         """
-        @biomedclip와 동일한 로더:
-        - 다양한 프리픽스를 정규화
-        - 필요 시 qkv -> q/k/v 슬라이스
-        - 모델 키/shape와 교집합만 로드
-        - LoRA/PEFT 관련 키(lora_, base_layer) 스킵
+        Loader identical to @biomedclip:
+        - normalize various prefixes
+        - slice qkv -> q/k/v when needed
+        - load only the intersection with model keys/shapes
+        - skip LoRA/PEFT related keys (lora_, base_layer)
         """
         print(f"[BioMedCLIPViT2D] Loading checkpoint from: {load_path}")
         ckpt = torch.load(load_path, map_location="cpu")
         state = ckpt.get("state_dict", ckpt.get("model_state_dict", ckpt.get("model", ckpt)))
 
-        # 메타 정보
+        # Meta info
         if isinstance(ckpt, dict):
             if "epoch" in ckpt:
                 print(f"  Checkpoint epoch: {ckpt['epoch']}")
@@ -397,7 +397,7 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
                 except Exception:
                     print(f"  Checkpoint val_loss: {ckpt['val_loss']}")
 
-        # DDP prefix 제거
+        # Strip DDP prefix
         if isinstance(state, dict):
             state = {k.replace("module.", ""): v for k, v in state.items()}
         else:
@@ -423,7 +423,7 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
 
         state = {_strip(k): v for k, v in state.items()}
 
-        # 모델의 키·shape 수집
+        # Collect model keys and shapes
         model_sd = trunk.state_dict()
         model_keys = set(model_sd.keys())
 
@@ -433,16 +433,16 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
         qkv_buffer = {}
 
         for k, v in state.items():
-            # 분류기/디코더/LoRA 전용 키는 스킵
+            # Skip classifier/decoder/LoRA-only keys
             if k.startswith("classifier.") or k.startswith("decoder."):
                 skipped.append(k)
                 continue
-            # LoRA adapter 키는 스킵
+            # Skip LoRA adapter keys
             if "lora_" in k or ".lora_" in k:
                 lora_keys_found = True
                 skipped.append(k)
                 continue
-            # base_layer 키: LoRA로 래핑된 원본 가중치 → .base_layer. 제거 후 로드
+            # base_layer keys: LoRA-wrapped original weights -> strip .base_layer. then load
             if "base_layer" in k:
                 lora_keys_found = True
                 base_key = k.replace(".base_layer.", ".")
@@ -455,18 +455,18 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
 
             new_key = self._normalize_key_for_trunk(k)
 
-            # qkv 케이스는 모아뒀다가 나중에 쪼개기
+            # Collect qkv cases and split them later
             if new_key.endswith("attn.qkv.weight") or new_key.endswith("attn.qkv.bias"):
                 qkv_buffer[new_key] = v
                 continue
 
-            # 최종적으로 우리 모델에 존재하는 키만 채택 + shape도 체크
+            # Finally keep only keys that exist in our model + also check shape
             if new_key in model_keys and model_sd[new_key].shape == v.shape:
                 filtered[new_key] = v
             else:
                 skipped.append(k)
 
-        # qkv → q/k/v 분해 반영
+        # Apply qkv -> q/k/v decomposition
         if len(qkv_buffer) > 0:
             for qkv_key, tensor in qkv_buffer.items():
                 parts = qkv_key.split(".")
@@ -583,8 +583,8 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
                 return_patch_at: Optional[int] = None,
                 return_slices: bool = False):
         # x: (B,C,D,H,W)
-        # B*D 슬라이스를 fp16으로 한 번에 처리하면 overflow → NaN 발생.
-        # encoder forward 전체를 fp32로 강제한다.
+        # Processing B*D slices at once in fp16 causes overflow -> NaN.
+        # Force the entire encoder forward to fp32.
         device_type = x.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
             return self._forward_impl(x.float(), return_layers, return_patch_at=return_patch_at,
@@ -621,12 +621,12 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
                 ph = t_norm.view(B, D, t_norm.size(1), t_norm.size(2)).mean(dim=1)  # (B,1+N,D)
                 patch_hidden = ph.detach().clone()  # stop_gradient (averaged)
                 if return_slices:
-                    # CLS 제외, (B*D, N, 768) — slice별, detached
+                    # Excluding CLS, (B*D, N, 768) — per-slice, detached
                     patch_hidden_slices = t_norm[:, 1:, :].detach().clone()
 
         last_norm = self.vit.norm(tokens)  # (B*D, 1+N, 768)
         last_hidden = last_norm.view(B, D, last_norm.size(1), last_norm.size(2)).mean(dim=1)  # (B,1+N,768)
-        # return_slices=True 일 때: CLS 제외 per-slice last hidden, NOT detached (decoder input)
+        # When return_slices=True: per-slice last hidden excluding CLS, NOT detached (decoder input)
         last_hidden_slices = last_norm[:, 1:, :] if return_slices else None  # (B*D, N, 768)
 
         cls_feats = torch.stack(cls_list, dim=0)  # (K,B,D)
@@ -640,29 +640,29 @@ class ImageEncoderBioMedCLIP2D(nn.Module):
 
 class _DINOv2VitAdapter:
     """
-    DINOv2 (HuggingFace Dinov2Model) 를 stage2가 기대하는
-    .vit.blocks / .vit.norm / .vit.pos_embed 인터페이스로 노출하는 thin adapter.
-    실제 파라미터를 복사하지 않고 참조만 연결한다.
+    Thin adapter exposing DINOv2 (HuggingFace Dinov2Model) through the
+    .vit.blocks / .vit.norm / .vit.pos_embed interface that stage2 expects.
+    Only links references; does not copy the actual parameters.
     """
     def __init__(self, dinov2_model, num_patches: int):
-        # stage2에서 replace_linear_with_lora(enc.vit.blocks[idx], ...) 로 접근
+        # Accessed in stage2 via replace_linear_with_lora(enc.vit.blocks[idx], ...)
         self.blocks = dinov2_model.encoder.layer
-        # stage2에서 self.vit.norm(tokens) 로 접근
+        # Accessed in stage2 via self.vit.norm(tokens)
         self.norm = dinov2_model.layernorm
-        # stage2에서 vit.pos_embed.size(1) - 1 로 패치 수 계산
-        # DINOv2는 pos_embed이 embeddings.position_embeddings (1, 1+Np, C)
-        # 직접 참조하되, 이미지 크기가 다르면 interpolate한 텐서를 넣어둠
+        # stage2 computes patch count via vit.pos_embed.size(1) - 1
+        # In DINOv2 the pos_embed is embeddings.position_embeddings (1, 1+Np, C)
+        # Reference it directly, but store an interpolated tensor when image size differs
         self.pos_embed = dinov2_model.embeddings.position_embeddings
 
 
 class ImageEncoderDINOv2_2D(nn.Module):
     """
-    DINOv2 (facebook/dinov2-base) 기반 2D 인코더.
-    - 입력: (B,C,D,H,W) 3D 볼륨 -> 2D slice로 펼쳐 DINOv2에 통과
-    - layer별 CLS를 slice 평균 후 반환 (return_layers는 1-based)
-    - last_hidden은 최종 layer token을 slice 평균해서 (B, 1+N, D)
-    - stage2 호환: .vit.blocks, .vit.norm, .vit.pos_embed 인터페이스 제공
-    - LoRA: replace_linear_with_lora(enc.vit.blocks[idx]) 로 적용 가능
+    2D encoder based on DINOv2 (facebook/dinov2-base).
+    - Input: (B,C,D,H,W) 3D volume -> unrolled into 2D slices and passed through DINOv2
+    - Per-layer CLS returned after slice averaging (return_layers is 1-based)
+    - last_hidden is the final layer tokens slice-averaged to (B, 1+N, D)
+    - stage2 compatibility: provides .vit.blocks, .vit.norm, .vit.pos_embed interface
+    - LoRA: can be applied via replace_linear_with_lora(enc.vit.blocks[idx])
     """
     def __init__(
         self,
@@ -683,14 +683,14 @@ class ImageEncoderDINOv2_2D(nn.Module):
         self.hidden_size = self.config.hidden_size   # 768
         self.patch_size_2d = self.config.patch_size   # 14
 
-        # 이미지 크기에 따른 패치 수 계산 (H, W 기준)
+        # Compute patch count from image size (based on H, W)
         H, W = int(img_size[1]), int(img_size[2])
         self.num_patches = (H // self.patch_size_2d) * (W // self.patch_size_2d)
 
-        # position embedding interpolation (pretrained 224→target HW)
+        # position embedding interpolation (pretrained 224->target HW)
         self._interpolate_pos_embed(H, W)
 
-        # stage2 호환 인터페이스 (.vit.blocks, .vit.norm, .vit.pos_embed)
+        # stage2 compatibility interface (.vit.blocks, .vit.norm, .vit.pos_embed)
         self.vit = _DINOv2VitAdapter(dinov2, self.num_patches)
 
         self.use_grad_ckpt = False
@@ -702,7 +702,7 @@ class ImageEncoderDINOv2_2D(nn.Module):
         self.use_grad_ckpt = True
 
     def _interpolate_pos_embed(self, H: int, W: int):
-        """DINOv2 pretrained pos_embed을 현재 이미지 크기에 맞게 interpolate."""
+        """Interpolate DINOv2 pretrained pos_embed to the current image size."""
         pos_embed = self.dinov2.embeddings.position_embeddings  # (1, 1+Np_old, C)
         Np_old = pos_embed.shape[1] - 1
         Np_new = self.num_patches
@@ -727,8 +727,8 @@ class ImageEncoderDINOv2_2D(nn.Module):
 
     def _load_pretrained_weights(self, ckpt_path: str):
         """
-        train_ssl_2D.py (MAE2D + DINOv2_2D)로 학습된 체크포인트 로드.
-        다양한 prefix 래핑(encoder.dinov2.*, DDP module.*, PEFT base_model.*)을 처리.
+        Load a checkpoint trained with train_ssl_2D.py (MAE2D + DINOv2_2D).
+        Handles various prefix wrappings (encoder.dinov2.*, DDP module.*, PEFT base_model.*).
         """
         print(f"[ImageEncoderDINOv2_2D] Loading checkpoint from: {ckpt_path}")
         ckpt = torch.load(ckpt_path, map_location="cpu")
@@ -746,10 +746,10 @@ class ImageEncoderDINOv2_2D(nn.Module):
         if not isinstance(state, dict):
             raise ValueError("Checkpoint does not contain a valid state dict")
 
-        # DDP prefix 제거
+        # Strip DDP prefix
         state = {k.replace("module.", ""): v for k, v in state.items()}
 
-        # 다양한 prefix 정규화 → dinov2.* 으로 통일
+        # Normalize various prefixes -> unify to dinov2.*
         PREFIXES = [
             "encoder.dinov2.base_model.model.",   # PEFT-wrapped DINOv2
             "encoder.dinov2.",                      # MAE2D.encoder.dinov2.*
@@ -760,13 +760,13 @@ class ImageEncoderDINOv2_2D(nn.Module):
         ]
 
         def _strip_to_dinov2(k: str) -> Optional[str]:
-            """키를 dinov2.* 형태로 정규화. 관련 없는 키는 None 반환."""
+            """Normalize key to dinov2.* form. Return None for unrelated keys."""
             for p in PREFIXES:
                 if k.startswith(p):
                     return "dinov2." + k[len(p):]
             if k.startswith("dinov2."):
                 return k
-            return None  # decoder, classifier 등 무관한 키
+            return None  # unrelated keys such as decoder, classifier
 
         filtered = {}
         skipped = []
@@ -776,12 +776,12 @@ class ImageEncoderDINOv2_2D(nn.Module):
         model_keys = set(model_sd.keys())
 
         for k, v in state.items():
-            # LoRA adapter 키 스킵
+            # Skip LoRA adapter keys
             if "lora_" in k:
                 lora_keys_found = True
                 skipped.append(k)
                 continue
-            # base_layer 키: LoRA 래핑된 원본 가중치 → .base_layer. 제거
+            # base_layer keys: LoRA-wrapped original weights -> strip .base_layer.
             if "base_layer" in k:
                 lora_keys_found = True
                 k_clean = k.replace(".base_layer.", ".")
@@ -814,7 +814,7 @@ class ImageEncoderDINOv2_2D(nn.Module):
         print(f"  ✅ Loaded {loaded_count}/{len(filtered)} weights (strict=False)")
 
     def _ensure_3ch(self, x2d: torch.Tensor) -> torch.Tensor:
-        """DINOv2는 3채널 입력을 기대. 1ch → 3ch repeat."""
+        """DINOv2 expects 3-channel input. Repeat 1ch -> 3ch."""
         c = x2d.size(1)
         if c == 3:
             return x2d
@@ -829,9 +829,9 @@ class ImageEncoderDINOv2_2D(nn.Module):
                 return_slices: bool = False):
         """
         x: (B, C, D, H, W)
-        return_layers:   1-based block index (예: 6, 9, 12)
-        return_patch_at: 해당 레이어의 전체 토큰을 patch_hidden으로 반환 (PatchFeatureMAE용)
-        return_slices:   True이면 slice 평균 전 (B*D, N, 768)을 last_hidden_slices에 저장
+        return_layers:   1-based block index (e.g. 6, 9, 12)
+        return_patch_at: return all tokens of this layer as patch_hidden (for PatchFeatureMAE)
+        return_slices:   if True, store pre-slice-average (B*D, N, 768) in last_hidden_slices
         """
         device_type = x.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
@@ -888,8 +888,8 @@ class ImageEncoderDINOv2_2D(nn.Module):
 
 class TextEncoderBERT(nn.Module):
     """
-    SNP 텍스트용 BERT 인코더.
-    - output_hidden_states=True로 6/9/12층 hidden state에서 CLS를 뽑음
+    BERT encoder for SNP text.
+    - Extracts CLS from hidden states of layers 6/9/12 via output_hidden_states=True
     """
     def __init__(self, bert_name: str = "bert-base-uncased"):
         super().__init__()
@@ -899,12 +899,12 @@ class TextEncoderBERT(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, return_layers: List[int]):
         out = self.model(input_ids=input_ids, attention_mask=attention_mask)
-        # hidden_states: (embeddings + 각 layer 출력) 총 13개(bert-base)
+        # hidden_states: (embeddings + each layer output), 13 total (bert-base)
         hidden_states = out.hidden_states  # tuple length 13
 
         cls_list = []
         for L in return_layers:
-            # BERT는 hidden_states[0]=emb, hidden_states[1]=layer1 ... hidden_states[12]=layer12
+            # For BERT: hidden_states[0]=emb, hidden_states[1]=layer1 ... hidden_states[12]=layer12
             cls = hidden_states[L][:, 0]  # (B,D)
             cls_list.append(cls)
 
@@ -916,23 +916,23 @@ class TextEncoderBERT(nn.Module):
 
 class TextEncoderDNABERTLSTM(nn.Module):
     """
-    SNP 텍스트용 DNABERT + LSTM 인코더 (per-gene 처리).
+    DNABERT + LSTM encoder for SNP text (per-gene processing).
 
-    원본 노트북 설계를 그대로 따름:
-      1) gene마다 독립적으로 BERT 통과 → token-level hidden states (L, H_bert)
-      2) gene마다 LSTM 통과 → last valid hidden state (H_lstm,)
-      3) 전체 gene 임베딩을 concat → (G * H_lstm,) → concat_proj → (out_dim,) = CLS
+    Follows the original notebook design exactly:
+      1) each gene independently through BERT -> token-level hidden states (L, H_bert)
+      2) each gene through LSTM -> last valid hidden state (H_lstm,)
+      3) concat all gene embeddings -> (G * H_lstm,) -> concat_proj -> (out_dim,) = CLS
 
-    입력 텐서 형태:
+    Input tensor shapes:
       input_ids:      (B, G, L)
       attention_mask: (B, G, L)
 
-    출력:
-      cls_feats:   (K, B, out_dim)  — hook layer 수 K, concat 집계
-      last_hidden: (B, G, out_dim)  — per-gene 토큰 임베딩 (패치 branch용)
+    Output:
+      cls_feats:   (K, B, out_dim)  — K hook layers, concat aggregation
+      last_hidden: (B, G, out_dim)  — per-gene token embeddings (for the patch branch)
 
-    메모리 관리:
-      B×G가 크면 OOM이 발생할 수 있으므로 gene_chunk_size 단위로 BERT를 청크 처리.
+    Memory management:
+      When B*G is large OOM may occur, so BERT is processed in chunks of gene_chunk_size.
     """
     def __init__(
         self,
@@ -962,9 +962,9 @@ class TextEncoderDNABERTLSTM(nn.Module):
             batch_first=True,
         )
         self.hidden_dim = hidden_dim
-        # per-gene projection: last valid LSTM hidden → out_dim (패치 토큰용)
+        # per-gene projection: last valid LSTM hidden -> out_dim (for patch tokens)
         self.gene_proj = nn.Linear(hidden_dim, out_dim)
-        # concat projection: G개 gene 임베딩 concat → out_dim (CLS용, 원본 설계)
+        # concat projection: concat of G gene embeddings -> out_dim (for CLS, original design)
         self.concat_proj = nn.Linear(hidden_dim * num_genes, out_dim)
         self.gene_chunk_size = gene_chunk_size
 
@@ -999,7 +999,7 @@ class TextEncoderDNABERTLSTM(nn.Module):
 
     def _encode_layer_tokens(self, tokens: torch.Tensor, attention_mask: torch.Tensor):
         # tokens: (B*G, S, H_bert), attention_mask: (B*G, S)
-        # 반환: (B*G, S, H_lstm) — proj 없는 raw LSTM 출력
+        # returns: (B*G, S, H_lstm) — raw LSTM output without proj
         lengths = attention_mask.long().sum(dim=1).clamp(min=1)
         packed = nn.utils.rnn.pack_padded_sequence(
             tokens,
@@ -1020,21 +1020,21 @@ class TextEncoderDNABERTLSTM(nn.Module):
         input_ids:      (B, G, L)
         attention_mask: (B, G, L)
 
-        처리 흐름 (원본 SNPBERT 설계 준수):
-          1) (B, G, L) → (B*G, L) 로 flatten
-          2) gene_chunk_size 단위로 BERT 청크 처리 → 각 hook layer의 hidden states 수집
-          3) 각 layer별:
-             - LSTM → last valid hidden (B*G, H_lstm)
-             - CLS:  G개 gene 임베딩 concat (B, G*H_lstm) → concat_proj → (B, out_dim)
-             - last_hidden: per-gene gene_proj → (B, G, out_dim) (패치 branch용 토큰)
+        Processing flow (follows the original SNPBERT design):
+          1) flatten (B, G, L) -> (B*G, L)
+          2) process BERT in chunks of gene_chunk_size -> collect hidden states of each hook layer
+          3) for each layer:
+             - LSTM -> last valid hidden (B*G, H_lstm)
+             - CLS:  concat G gene embeddings (B, G*H_lstm) -> concat_proj -> (B, out_dim)
+             - last_hidden: per-gene gene_proj -> (B, G, out_dim) (tokens for the patch branch)
           4) cls_feats:   (K, B, out_dim) — K = len(return_layers)
-             last_hidden: (B, G, out_dim) — 마지막 hook layer 기준
+             last_hidden: (B, G, out_dim) — based on the last hook layer
         """
         B, G, L = input_ids.shape
         ids_flat = input_ids.view(B * G, L)       # (B*G, L)
         mask_flat = attention_mask.view(B * G, L)  # (B*G, L)
 
-        # ---- BERT 청크 처리: hidden states 수집 ----
+        # ---- BERT chunk processing: collect hidden states ----
         hidden_collect: Dict[int, List[torch.Tensor]] = {layer_L: [] for layer_L in return_layers}
 
         for start in range(0, B * G, self.gene_chunk_size):
@@ -1051,7 +1051,7 @@ class TextEncoderDNABERTLSTM(nn.Module):
             for layer_L in return_layers
         }
 
-        # ---- sequence 유효 길이 (padding 제외) ----
+        # ---- valid sequence lengths (excluding padding) ----
         lengths = mask_flat.long().sum(dim=1).clamp(min=1)  # (B*G,)
         last_idx = (lengths - 1).clamp(min=0)               # (B*G,)
 
@@ -1062,19 +1062,19 @@ class TextEncoderDNABERTLSTM(nn.Module):
             layer_tokens = hidden_states[layer_L]                          # (B*G, L, H_bert)
             lstm_out = self._encode_layer_tokens(layer_tokens, mask_flat)  # (B*G, L, H_lstm)
 
-            # 각 gene의 last valid LSTM hidden 추출 → (B*G, H_lstm)
+            # Extract each gene's last valid LSTM hidden -> (B*G, H_lstm)
             gene_emb_raw = lstm_out[torch.arange(B * G, device=lstm_out.device), last_idx, :]
 
-            # CLS: G개 gene 임베딩 concat (원본 설계) → concat_proj → (B, out_dim)
+            # CLS: concat G gene embeddings (original design) -> concat_proj -> (B, out_dim)
             gene_flat = gene_emb_raw.view(B, G * self.hidden_dim)  # (B, G*H_lstm)
             cls = self.concat_proj(gene_flat)                       # (B, out_dim)
             cls_list.append(cls)
 
-            # last_hidden: per-gene projection → (B, G, out_dim) (패치 토큰용)
+            # last_hidden: per-gene projection -> (B, G, out_dim) (for patch tokens)
             gene_emb_proj = self.gene_proj(gene_emb_raw).view(B, G, -1)  # (B, G, out_dim)
             encoded_cache[layer_L] = gene_emb_proj
 
         cls_feats = torch.stack(cls_list, dim=0)  # (K, B, out_dim)
-        # last_hidden: (B, G, out_dim) — per-gene 임베딩 (CLS 없음). multimodal patch branch에서 snp_seq = last_hidden 전체 사용
+        # last_hidden: (B, G, out_dim) — per-gene embeddings (no CLS). The multimodal patch branch uses the full last_hidden as snp_seq
         last_hidden = encoded_cache[return_layers[-1]]
         return EncoderMultiLayerOutput(layers=return_layers, cls_feats=cls_feats, last_hidden=last_hidden)

@@ -1,28 +1,29 @@
 # ramp/models/fusion_mmformer.py
 # -*- coding: utf-8 -*-
 """
-mmFormer fusion head — 원문 충실 이식 (encoder 제외, fusion 모듈 파라미터 동일)
+mmFormer fusion head — faithful port of the original (excluding encoder; fusion module params identical)
 ==============================================================================
 
 Zhang et al., "mmFormer: Multimodal Medical Transformer for Incomplete
 Multimodal Learning of Brain Tumor Segmentation", MICCAI 2022.
 github.com/YaoZhang93/mmFormer
 
-원문 fusion 부(IntraFormer / InterFormer)를 그대로 포팅. 원문 상수:
+The original fusion part (IntraFormer / InterFormer) is ported as-is. Original constants:
   transformer_basic_dims = 512
   mlp_dim                = 4096
   num_heads              = 8
-  depth                  = 1          (IntraFormer / InterFormer 공통)
+  depth                  = 1          (shared by IntraFormer / InterFormer)
   dropout_rate           = 0.1
-  per-modality pos: nn.Parameter(1, N_tokens, 512), Transformer 가 매 레이어 pos 가산
+  per-modality pos: nn.Parameter(1, N_tokens, 512); the Transformer adds pos at every layer
 
-세그멘테이션 decoder 는 분류로 대체:
-  * IntraFormer 후 modality-specific 표현 → (deep supervision) 모달별 보조 분류기 = sep loss
-  * InterFormer 후 modality-invariant 표현 → mean pool → 분류기          = fuse loss
-  * loss = fuse + Σ sep   (원문 train.py: fuse + sep + prm, 전부 weight 1.0)
+The segmentation decoder is replaced with classification:
+  * After IntraFormer, modality-specific representation → (deep supervision) per-modality auxiliary classifier = sep loss
+  * After InterFormer, modality-invariant representation → mean pool → classifier = fuse loss
+  * loss = fuse + Σ sep   (original train.py: fuse + sep + prm, all weight 1.0)
 
-encoder 는 프로젝트 pretrained encoder(768-d) 를 쓰므로, 원문 encode_conv(128→512) 대신
-768→512 투영만 encoder-side 로 둔다(이 부분만 원문과 다름).
+Since the encoder uses the project's pretrained encoder (768-d), instead of the
+original encode_conv (128→512) only a 768→512 projection is placed encoder-side
+(this is the only difference from the original).
 """
 
 from typing import Dict, List, Optional
@@ -31,7 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# 원문 상수
+# original constants
 TRANSFORMER_DIM = 512
 MLP_DIM = 4096
 NUM_HEADS = 8
@@ -39,7 +40,7 @@ DEPTH = 1
 DROPOUT = 0.1
 
 
-# ───────── 원문 mmformer.py 의 Transformer 블록 그대로 ─────────
+# ───────── Transformer block from the original mmformer.py, as-is ─────────
 class SelfAttention(nn.Module):
     def __init__(self, dim, heads=8, qkv_bias=False, qk_scale=None, dropout_rate=0.0):
         super().__init__()
@@ -100,7 +101,7 @@ class FeedForward(nn.Module):
 
 
 class Transformer(nn.Module):
-    """원문 Transformer: 매 레이어 pos 를 더한 뒤 attention+FFN."""
+    """Original Transformer: add pos at each layer, then attention+FFN."""
     def __init__(self, embedding_dim, depth, heads, mlp_dim, dropout_rate=0.1):
         super().__init__()
         self.depth = depth
@@ -126,7 +127,7 @@ class Transformer(nn.Module):
 class MMFormerClassifier(nn.Module):
     def __init__(
         self,
-        dim: int,                       # pretrained encoder 차원 (768)
+        dim: int,                       # pretrained encoder dim (768)
         modalities: List[str],
         token_counts: Dict[str, int],
         num_classes: int = 2,
@@ -140,10 +141,10 @@ class MMFormerClassifier(nn.Module):
         self.modalities = list(modalities)
         self.td = transformer_dim
 
-        # encoder-side: 768 → 512 투영 (원문 encode_conv 대응)
+        # encoder-side: 768 → 512 projection (corresponds to the original encode_conv)
         self.encode_proj = nn.ModuleDict({m: nn.Linear(dim, transformer_dim) for m in self.modalities})
 
-        # IntraFormer: 모달별 pos + Transformer + 보조(sep) 분류기
+        # IntraFormer: per-modality pos + Transformer + auxiliary (sep) classifier
         self.pos = nn.ParameterDict()
         self.intra = nn.ModuleDict()
         self.sep_head = nn.ModuleDict()
@@ -153,7 +154,7 @@ class MMFormerClassifier(nn.Module):
             self.intra[m] = Transformer(transformer_dim, depth, heads, mlp_dim, dropout)
             self.sep_head[m] = nn.Linear(transformer_dim, num_classes)
 
-        # InterFormer: concat 토큰 self-attention
+        # InterFormer: self-attention over concatenated tokens
         self.inter = Transformer(transformer_dim, depth, heads, mlp_dim, dropout)
         self.fuse_head = nn.Linear(transformer_dim, num_classes)
 
@@ -174,9 +175,9 @@ class MMFormerClassifier(nn.Module):
             valid = feats[f"valid_{m}"]
 
             h = self.intra[m](tok, self.pos[m])                 # IntraFormer
-            h = h * valid.float().view(B, 1, 1)                 # MaskModal (결측 0)
+            h = h * valid.float().view(B, 1, 1)                 # MaskModal (missing → 0)
 
-            # deep supervision (sep loss): 존재 샘플만
+            # deep supervision (sep loss): present samples only
             if labels is not None and valid.any():
                 idx = torch.where(valid)[0]
                 pooled = self._masked_mean(h, valid)[idx]
@@ -186,13 +187,13 @@ class MMFormerClassifier(nn.Module):
             pos_list.append(self.pos[m].expand(B, -1, -1))
             valid_list.append(valid.view(B, 1).expand(B, tok.size(1)))
 
-        # InterFormer: concat 토큰 + concat pos
+        # InterFormer: concat tokens + concat pos
         tokens = torch.cat(intra_tokens, dim=1)                 # (B,T,512)
         pos = torch.cat(pos_list, dim=1)                        # (B,T,512)
         token_valid = torch.cat(valid_list, dim=1)              # (B,T)
 
         h = self.inter(tokens, pos)                             # (B,T,512)
-        # modality-invariant 표현 → valid 토큰 mean pool
+        # modality-invariant representation → mean pool over valid tokens
         vf = token_valid.float().unsqueeze(-1)
         pooled = (h * vf).sum(dim=1) / vf.sum(dim=1).clamp(min=1e-6)
         logits = self.fuse_head(pooled)                         # (B,C)

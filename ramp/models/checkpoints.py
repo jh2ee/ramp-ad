@@ -6,10 +6,10 @@ import torch
 
 def load_pretrained(model, ckpt_path: Optional[str], strict: bool = False, key: Optional[str] = None):
     """
-    pretrained weight 로딩 유틸.
-    - ckpt가 {"state_dict": ...} 형태면 key="state_dict"
-    - 아니면 None으로 두고 그대로 로드
-    - strict=False 기본: 아키텍처 확장/키 불일치에 유연
+    Utility for loading pretrained weights.
+    - If the ckpt is of the form {"state_dict": ...}, pass key="state_dict"
+    - Otherwise leave it as None and load directly
+    - strict=False by default: tolerant of architecture extensions / key mismatches
     """
     if ckpt_path is None:
         return
@@ -18,8 +18,8 @@ def load_pretrained(model, ckpt_path: Optional[str], strict: bool = False, key: 
     state = obj[key] if (key is not None and key in obj) else obj
 
     result = model.load_state_dict(state, strict=strict)
-    # PyTorch 1.11+: strict=False 시 _IncompatibleKeys(missing_keys, unexpected_keys) 반환
-    # strict=True 또는 구버전: None 반환 가능
+    # PyTorch 1.11+: with strict=False, returns _IncompatibleKeys(missing_keys, unexpected_keys)
+    # strict=True or older versions: may return None
     if result is not None:
         missing = getattr(result, "missing_keys", [])
         unexpected = getattr(result, "unexpected_keys", [])

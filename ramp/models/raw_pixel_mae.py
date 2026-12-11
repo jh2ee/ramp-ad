@@ -3,16 +3,16 @@
 """
 Raw pixel patch reconstruction MAE.
 
-PatchFeatureMAE와 동일한 구조이나 복원 target이 다름:
-  - PatchFeatureMAE: encoder 중간 layer features (768-dim)
-  - RawPixelMAE:     raw pixel patches (patch_h × patch_w × in_chans dim)
+Same structure as PatchFeatureMAE but with a different reconstruction target:
+  - PatchFeatureMAE: encoder intermediate-layer features (768-dim)
+  - RawPixelMAE:     raw pixel patches (patch_h x patch_w x in_chans dim)
 
-설계:
-  - T1/PET 각각 독립 decoder (modality-specific, output dim = patch_dim)
-  - SNP: reconstruction 대상 아님, FiLM conditioning으로만 사용
-  - 항상 per-slice 처리 (raw pixel은 slice-specific)
-  - per-patch normalization (MAE 논문 방식): target을 patch 단위로 normalize
-    → loss가 high-intensity 패치에 지배되지 않음
+Design:
+  - Independent decoder for each of T1/PET (modality-specific, output dim = patch_dim)
+  - SNP: not a reconstruction target, used only for FiLM conditioning
+  - Always processed per-slice (raw pixels are slice-specific)
+  - per-patch normalization (as in the MAE paper): normalize the target per patch
+    -> prevents the loss from being dominated by high-intensity patches
 """
 
 from typing import Optional, Tuple
@@ -22,10 +22,10 @@ import torch.nn as nn
 
 class RawPixelDecoder(nn.Module):
     """
-    Raw pixel 복원용 경량 Transformer decoder.
+    Lightweight Transformer decoder for raw pixel reconstruction.
 
-    PatchFeatureMAE의 ModalityDecoder와 동일 구조이나
-    pred head의 output dim이 patch_dim (pixel 차원)으로 변경.
+    Same structure as PatchFeatureMAE's ModalityDecoder, except the
+    pred head output dim is changed to patch_dim (the pixel dimension).
     """
 
     def __init__(
@@ -49,7 +49,7 @@ class RawPixelDecoder(nn.Module):
         self.pred = nn.Linear(dim, out_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (B, N, D) → (B, N, out_dim)"""
+        """x: (B, N, D) -> (B, N, out_dim)"""
         return self.pred(self.blocks(x))
 
 
@@ -59,15 +59,15 @@ class RawPixelMAE(nn.Module):
 
     Args:
         dim:               encoder hidden dim (default 768)
-        t1_patch_size:     T1 encoder의 2D patch size (e.g., 16 for BioMedCLIP)
-        pet_patch_size:    PET encoder의 2D patch size
-        in_chans:          입력 이미지 채널 수 (medical image는 보통 1)
+        t1_patch_size:     T1 encoder's 2D patch size (e.g., 16 for BioMedCLIP)
+        pet_patch_size:    PET encoder's 2D patch size
+        in_chans:          number of input image channels (usually 1 for medical images)
         decoder_depth:     decoder transformer depth
         decoder_heads:     decoder attention heads
-        decoder_mlp_ratio: decoder FFN 비율
-        snp_conditioning:  SNP CLS → FiLM conditioning on/off
-        shared_decoder:    T1/PET 동일 decoder 사용 (ablation용)
-        per_patch_norm:    target을 per-patch normalize (MAE 논문 방식)
+        decoder_mlp_ratio: decoder FFN ratio
+        snp_conditioning:  SNP CLS -> FiLM conditioning on/off
+        shared_decoder:    use the same decoder for T1/PET (for ablation)
+        per_patch_norm:    normalize the target per-patch (as in the MAE paper)
     """
 
     def __init__(
@@ -94,11 +94,11 @@ class RawPixelMAE(nn.Module):
         t1_patch_dim = t1_patch_size * t1_patch_size * in_chans
         pet_patch_dim = pet_patch_size * pet_patch_size * in_chans
 
-        # Learnable mask token (모달리티 공유)
+        # Learnable mask token (shared across modalities)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
-        # Decoder 위치 임베딩
+        # Decoder positional embedding
         self._max_patches = 2048
         self.dec_pos_embed = nn.Parameter(torch.zeros(1, self._max_patches, dim))
         nn.init.trunc_normal_(self.dec_pos_embed, std=0.02)
@@ -135,8 +135,8 @@ class RawPixelMAE(nn.Module):
         snp_feat: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """
-        Masked 위치를 mask_token으로 치환 후 decoder 통과.
-        반환: (B, N, patch_dim) — 전체 위치 예측 (loss는 masked 위치만)
+        Replace masked positions with mask_token, then pass through the decoder.
+        Returns: (B, N, patch_dim) — predictions for all positions (loss uses masked positions only)
         """
         B, N, D = patches.shape
         mask_exp = mask.unsqueeze(-1)
@@ -153,31 +153,31 @@ class RawPixelMAE(nn.Module):
     @staticmethod
     def patchify(img: torch.Tensor, patch_size: int) -> torch.Tensor:
         """
-        이미지를 non-overlapping 패치로 분할 후 flatten.
+        Split the image into non-overlapping patches, then flatten.
 
         Args:
-            img: (B_eff, C, H, W) — per-slice 2D 이미지
-            patch_size: 2D patch 크기 (정사각형)
+            img: (B_eff, C, H, W) — per-slice 2D image
+            patch_size: 2D patch size (square)
 
         Returns:
             (B_eff, N, patch_size*patch_size*C)
         """
         B, C, H, W = img.shape
         p = patch_size
-        # encoder가 처리하지 않는 나머지 픽셀 제거
+        # drop the leftover pixels the encoder does not process
         H_trim = (H // p) * p
         W_trim = (W // p) * p
         img = img[:, :, :H_trim, :W_trim]
 
         gh, gw = H_trim // p, W_trim // p
-        # (B, C, gh, p, gw, p) → (B, gh, gw, p, p, C) → (B, N, patch_dim)
+        # (B, C, gh, p, gw, p) -> (B, gh, gw, p, p, C) -> (B, N, patch_dim)
         x = img.reshape(B, C, gh, p, gw, p)
         x = x.permute(0, 2, 4, 3, 5, 1).reshape(B, gh * gw, -1)
         return x
 
     def normalize_target(self, target: torch.Tensor) -> torch.Tensor:
         """
-        Per-patch normalization (MAE 논문 방식).
+        Per-patch normalization (as in the MAE paper).
 
         target: (B, N, patch_dim)
         returns: (target - mean) / std, per patch

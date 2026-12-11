@@ -20,13 +20,13 @@ def build_monai_transforms(
     apply_pet_transform: bool = False,
 ):
     """
-    기본 동작:
-      - 항상 image path를 로드하여 tensor로 변환한다.
-      - transform flag가 켜진 modality에 대해서만 orientation/resize/intensity를 적용한다.
+    Default behavior:
+      - always load the image path and convert it to a tensor.
+      - apply orientation/resize/intensity only to modalities whose transform flag is on.
 
-    주의:
-      - transform flag를 끄면 해당 modality는 원본 spatial shape를 유지한다.
-      - 이 경우 batch 내 샘플 shape이 서로 다르면 collate에서 stack이 불가능할 수 있다.
+    Note:
+      - if the transform flag is off, that modality keeps its original spatial shape.
+      - in that case, if sample shapes differ within a batch, stacking in collate may be impossible.
     """
     keys = ("t1", "pet")
     tx = [

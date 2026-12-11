@@ -179,7 +179,7 @@ def evaluate(model, dataloader, device, eval_modality='both'):
             use_mri = batch['has_mri'] and eval_modality != 'pet'
             use_pet = batch['has_pet'] and eval_modality != 't1'
             if not use_mri and not use_pet:
-                continue  # 단일 모달리티 강제 시 해당 모달리티 없는 샘플은 스킵
+                continue  # When forcing a single modality, skip samples missing that modality
             outputs = model(
                 mri=mri if use_mri else None,
                 pet=pet if use_pet else None,
@@ -303,7 +303,7 @@ def main():
         log_file.write(msg + '\n')
         log_file.flush()
 
-    # ---- test-only: 학습 건너뛰고 best ckpt 로드해서 평가만 수행 ----
+    # ---- test-only: skip training, load best ckpt and run evaluation only ----
     if args.test_only:
         assert test_loader is not None, '--test-only requires --test-csv'
         test_results = {}
@@ -311,7 +311,7 @@ def main():
                                ('best_acc', 'best_acc_model.pth')]:
             ckpt_path = os.path.join(args.out_dir, ckpt_name)
             if not os.path.exists(ckpt_path):
-                log(f"[test-only] {tag} ckpt 없음: {ckpt_path}, skip")
+                log(f"[test-only] {tag} ckpt not found: {ckpt_path}, skip")
                 continue
             ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
             model.load_state_dict(ckpt['model_state_dict'])

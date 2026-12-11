@@ -4,23 +4,23 @@
 Incomplete-Multimodal Fusion Baselines (supervised AD vs CN)
 ============================================================
 
-mmFormer / ShaSpec / Flex-MoE 세 가지 결측-모달 fusion 방법을,
-**Stage2 fusion 학습 init 에 쓰던 것과 동일한 pretrained encoder**
-(BioMedCLIP2D T1/PET + DNABERT-LSTM SNP) 위에 얹어 지도학습(이진분류) 한다.
+Three missing-modality fusion methods — mmFormer / ShaSpec / Flex-MoE — trained
+with supervision (binary classification) on top of the **same pretrained encoders
+used to init Stage2 fusion training** (BioMedCLIP2D T1/PET + DNABERT-LSTM SNP).
 
-공통 파이프라인
---------------
+Common pipeline
+---------------
   backbone.encode(batch) → per-modality tokens/CLS/validity
-     → fusion head(method) → logits + method별 aux loss
+     → fusion head(method) → logits + per-method aux loss
      → L = CE(logits, label) + Σ w·aux
 
-지원 method
------------
+Supported methods
+-----------------
   --method mmformer : IntraFormer/InterFormer + MaskModal + deep supervision
-  --method shaspec  : shared/specific + residual fusion + DCO/DAO + 결측 생성
+  --method shaspec  : shared/specific + residual fusion + DCO/DAO + missing generation
   --method flexmoe  : missing-modality bank + Sparse-MoE(G/S-Router)
 
-인코더/LoRA/SNP 옵션은 train_stage2_fusion.py 와 동일한 값을 쓰면 된다.
+Use the same encoder/LoRA/SNP options as train_stage2_fusion.py.
 """
 
 import gc
@@ -67,9 +67,9 @@ def parse_args():
     p.add_argument("--method", type=str, required=True,
                    choices=["mmformer", "shaspec", "flexmoe"])
     p.add_argument("--num-classes", type=int, default=2)
-    p.add_argument("--fold", type=str, default=None, help="fold 태그(로깅용)")
+    p.add_argument("--fold", type=str, default=None, help="fold tag (for logging)")
     p.add_argument("--no-per-combo", action="store_true",
-                   help="test 시 modality 조합별 inference 비활성화")
+                   help="Disable per-modality-combination inference at test time")
 
     # ── Data ──
     g = p.add_argument_group("Data")
@@ -85,7 +85,7 @@ def parse_args():
     g.add_argument("--batch-size", type=int, default=4)
     g.add_argument("--num-workers", type=int, default=8)
     g.add_argument("--full-modal-only", action="store_true",
-                   help="T1+PET+SNP 모두 존재하는 샘플만 학습 (기본: missing 포함 전체)")
+                   help="Train only on samples with T1+PET+SNP all present (default: all, including missing)")
 
     # ── Runtime ──
     g = p.add_argument_group("Runtime")
@@ -104,17 +104,17 @@ def parse_args():
     g.add_argument("--epochs", type=int, default=100)
     g.add_argument("--grad-clip", type=float, default=1.0)
     g.add_argument("--warmup-epochs", type=int, default=10,
-                   help="flexmoe: 이 구간은 완전-모달 샘플만 사용(G-Router 일반화 단계)")
+                   help="flexmoe: use only full-modal samples during this window (G-Router generalization phase)")
     g.add_argument("--patience", type=int, default=20)
     g.add_argument("--checkpoint-interval", type=int, default=0)
     g.add_argument("--eval-interval", type=int, default=1)
     g.add_argument("--balanced-ce", action="store_true",
-                   help="train label 역빈도로 CE class weight 적용")
+                   help="Apply CE class weights from inverse train-label frequency")
     g.add_argument("--synth-missing-prob", type=float, default=0.0,
-                   help=">0 이면 완전-모달 샘플의 모달 1개를 확률적으로 drop (robustness)")
+                   help=">0: probabilistically drop one modality of full-modal samples (robustness)")
     g.add_argument("--resume", type=str, default=None)
 
-    # ── Encoder / Checkpoint (train_stage2_fusion.py 와 동일) ──
+    # ── Encoder / Checkpoint (same as train_stage2_fusion.py) ──
     g = p.add_argument_group("Encoder")
     g.add_argument("--t1-encoder", type=str, default="biomedclip2d",
                    choices=["vit3d", "distanceloss3d", "biomedclip2d", "dinov2_2d"])
@@ -142,7 +142,7 @@ def parse_args():
     g.add_argument("--freeze-encoder", type=str, nargs="+", default=[],
                    choices=["t1", "pet", "snp"])
 
-    # ── SNP (3-modal 필수) ──
+    # ── SNP (required for 3-modal) ──
     g = p.add_argument_group("SNP")
     g.add_argument("--snp-pt-path", type=str, required=True)
     g.add_argument("--snp-gene-list", type=str, default="")
@@ -163,18 +163,18 @@ def parse_args():
     g.add_argument("--head-drop", type=float, default=0.1)
     g.add_argument("--head-heads", type=int, default=8)
     g.add_argument("--head-mlp-ratio", type=float, default=4.0)
-    # mmformer (원문: dim512/mlp4096/heads8/depth1/dropout0.1)
+    # mmformer (original: dim512/mlp4096/heads8/depth1/dropout0.1)
     g.add_argument("--mm-depth", type=int, default=1,
-                   help="IntraFormer/InterFormer Transformer depth (원문 1)")
+                   help="IntraFormer/InterFormer Transformer depth (original: 1)")
     g.add_argument("--mm-aux-weight", type=float, default=1.0,
-                   help="deep supervision(sep) 보조 loss 가중치 (원문 train.py: 1.0)")
+                   help="deep supervision (sep) auxiliary loss weight (original train.py: 1.0)")
     # shaspec
     g.add_argument("--sha-feat-dim", type=int, default=768)
     g.add_argument("--sha-dao-weight", type=float, default=0.1,  # α (BraTS)
-                   help="distribution alignment(DAO) 가중치 α")
+                   help="distribution alignment (DAO) weight α")
     g.add_argument("--sha-dco-weight", type=float, default=0.02,  # β (BraTS)
-                   help="domain classification(DCO) 가중치 β")
-    # flexmoe (원문 main.py 기본값)
+                   help="domain classification (DCO) weight β")
+    # flexmoe (original main.py defaults)
     g.add_argument("--moe-hidden-dim", type=int, default=128)
     g.add_argument("--moe-num-patches", type=int, default=16)
     g.add_argument("--moe-experts", type=int, default=16)
@@ -183,7 +183,7 @@ def parse_args():
     g.add_argument("--moe-heads", type=int, default=4)
     g.add_argument("--moe-dropout", type=float, default=0.5)
     g.add_argument("--moe-aux-weight", type=float, default=0.01,
-                   help="gate loss (CE + balance) 가중치 (원문 gate_loss_weight=1e-2)")
+                   help="gate loss (CE + balance) weight (original gate_loss_weight=1e-2)")
 
     args = p.parse_args()
     args.t1_img_size = tuple(args.t1_img_size)
@@ -204,7 +204,7 @@ def _resolve_gene_list(arg, snp_pt_path):
     obj = torch.load(snp_pt_path, map_location="cpu")
     gene_order = obj.get("gene_order", [])
     if not gene_order:
-        raise ValueError("--snp-gene-list 비어있고 pt 파일에 gene_order 없음")
+        raise ValueError("--snp-gene-list is empty and pt file has no gene_order")
     return [str(g) for g in gene_order]
 
 
@@ -220,7 +220,7 @@ def _log_config(logger, args):
 def build_head(args):
     dim = args.embed_dim
     if args.method == "mmformer":
-        # token_counts 는 backbone 에서 받아야 하므로 placeholder → main 에서 생성
+        # token_counts must come from the backbone, so placeholder → built in main
         return None
     if args.method == "shaspec":
         return ShaSpecClassifier(
@@ -239,7 +239,7 @@ def build_head(args):
 
 
 def combine_aux(method, aux, args):
-    """method별 aux dict → (weighted_scalar, logdict)."""
+    """Per-method aux dict → (weighted_scalar, logdict)."""
     total = None
     logd = {}
     if method == "mmformer":
@@ -263,7 +263,7 @@ def combine_aux(method, aux, args):
 
 
 def synth_drop(batch, prob, device):
-    """완전-모달 샘플에서 모달 1개를 확률적으로 drop (missing 플래그만 조정)."""
+    """Probabilistically drop one modality from full-modal samples (only toggles missing flags)."""
     if prob <= 0:
         return
     miss = torch.stack([batch["missing_t1"], batch["missing_pet"], batch["missing_snp"]], dim=1)
@@ -288,7 +288,7 @@ METRIC_KEYS = ["acc", "auc", "f1", "precision", "recall", "specificity"]
 
 
 def compute_metrics(labels, probs, thresh=0.5):
-    """이진분류 6개 metric: acc, auc, f1, precision, recall(sensitivity), specificity."""
+    """Six binary-classification metrics: acc, auc, f1, precision, recall(sensitivity), specificity."""
     labels = np.asarray(labels)
     probs = np.asarray(probs)
     preds = (probs >= thresh).astype(int)
@@ -309,8 +309,9 @@ def compute_metrics(labels, probs, thresh=0.5):
 @torch.no_grad()
 def _collect_probs(model, loader, device, amp, keep=None):
     """
-    keep: None=원래 결측 그대로. set(modalities)=해당 조합만 '관측'으로 두고
-          나머지는 강제 결측 처리(modality 조합별 inference 용).
+    keep: None = use original missingness as is. set(modalities) = treat only
+          that combination as 'observed' and force the rest to missing
+          (for per-modality-combination inference).
     """
     model.eval()
     probs, labels = [], []
@@ -330,7 +331,7 @@ def _collect_probs(model, loader, device, amp, keep=None):
 
 
 def all_modality_combos(modalities):
-    """비어있지 않은 모든 modality 조합 (크기 1..M). 반환: list of (name, set)."""
+    """All non-empty modality combinations (size 1..M). Returns: list of (name, set)."""
     combos = []
     for r in range(1, len(modalities) + 1):
         for c in combinations(modalities, r):
@@ -340,7 +341,7 @@ def all_modality_combos(modalities):
 
 @torch.no_grad()
 def evaluate_per_combo(model, loader, device, amp, modalities):
-    """각 modality 조합별로 강제 결측 inference → 6 metric dict 반환."""
+    """Forced-missing inference for each modality combination → 6-metric dict."""
     res = {}
     for name, keep in all_modality_combos(modalities):
         labels, probs = _collect_probs(model, loader, device, amp, keep=keep)
@@ -364,8 +365,8 @@ class FusionBaselineModel(nn.Module):
 
 
 def build_model(args, num_genes, logger=None):
-    """backbone(pretrained encoder + LoRA) + method별 fusion head → FusionBaselineModel.
-    train / inference 공용."""
+    """backbone (pretrained encoder + LoRA) + per-method fusion head → FusionBaselineModel.
+    Shared by train / inference."""
     backbone = build_backbone(args, num_genes=num_genes, logger=logger)
     if args.method == "mmformer":
         tc = backbone.token_counts()
@@ -380,7 +381,7 @@ def build_model(args, num_genes, logger=None):
 
 
 def build_data_components(args):
-    """xform / gene_list / num_genes / tokenizer / collate_fn 구성 (train / inference 공용)."""
+    """Build xform / gene_list / num_genes / tokenizer / collate_fn (shared by train / inference)."""
     xform = build_monai_transforms(
         t1_img_size=args.t1_img_size, pet_img_size=args.pet_img_size,
         apply_t1_transform=args.t1_apply_transform,
@@ -447,13 +448,13 @@ def main():
         )
 
     train_ds = _ds(args.csv)
-    full_idx = train_ds.get_full_modal_indices()        # T1+PET+SNP 모두 존재
-    img_full_idx = train_ds.get_imaging_full_indices()  # T1+PET 존재
+    full_idx = train_ds.get_full_modal_indices()        # T1+PET+SNP all present
+    img_full_idx = train_ds.get_imaging_full_indices()  # T1+PET present
     logger.info(
         f"train={len(train_ds)}  full-3modal={len(full_idx)}  "
         f"imaging-full={len(img_full_idx)}"
     )
-    # 완전-모달 warmup loader 는 3-modal full 우선, 너무 적으면 imaging-full fallback
+    # full-modal warmup loader prefers 3-modal full; falls back to imaging-full if too few
     warm_idx = full_idx if len(full_idx) >= args.batch_size else img_full_idx
     if len(warm_idx) < args.batch_size:
         warm_idx = list(range(len(train_ds)))
@@ -502,7 +503,7 @@ def main():
     model = build_model(args, num_genes, logger=logger).to(device)
 
     params = [p for p in model.parameters() if p.requires_grad]
-    logger.info(f"학습 파라미터 수 = {sum(p.numel() for p in params):,}")
+    logger.info(f"Trainable parameters = {sum(p.numel() for p in params):,}")
 
     optim = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optim, T_max=args.epochs, eta_min=1e-6)
@@ -604,7 +605,7 @@ def main():
         torch.save(_ckpt(epoch), os.path.join(args.out_dir, f"latest_{args.method}.pt"))
         gc.collect(); torch.cuda.empty_cache(); writer.flush()
 
-    # ─── Test (6 metric + modality 조합별 inference) ───
+    # ─── Test (6 metrics + per-modality-combination inference) ───
     if test_loader is not None:
         results = {}
         for name, path in [("best_auc", best_auc_path), ("best_acc", best_acc_path)]:
@@ -613,16 +614,16 @@ def main():
             model.load_state_dict(torch.load(path, map_location=device)["model"])
 
             overall = evaluate(model, test_loader, device, args.amp)
-            logger.info(f"[TEST-{name}] (실제 결측 그대로) "
+            logger.info(f"[TEST-{name}] (actual missingness as is) "
                         + "  ".join(f"{k}={overall[k]:.4f}" for k in METRIC_KEYS))
 
             entry = {"overall": overall}
             if not args.no_per_combo:
                 per_combo = evaluate_per_combo(model, test_loader, device, args.amp, MODALITIES)
                 entry["per_combo"] = per_combo
-                # 표 형태 로그
+                # tabular log
                 hdr = "    {:<16s}".format("combo") + "".join(f"{k:>12s}" for k in METRIC_KEYS)
-                logger.info(f"  [TEST-{name}] modality 조합별 inference:\n" + hdr)
+                logger.info(f"  [TEST-{name}] per-modality-combination inference:\n" + hdr)
                 for combo, mm in per_combo.items():
                     row = "    {:<16s}".format(combo) + "".join(f"{mm[k]:>12.4f}" for k in METRIC_KEYS)
                     logger.info(row)
@@ -635,7 +636,7 @@ def main():
         if results:
             with open(os.path.join(args.out_dir, f"test_result_{args.method}.json"), "w") as f:
                 json.dump(results, f, indent=2)
-            logger.info(f"  test 결과 저장 → {args.out_dir}/test_result_{args.method}.json")
+            logger.info(f"  test results saved → {args.out_dir}/test_result_{args.method}.json")
     writer.close()
 
 

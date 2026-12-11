@@ -1,17 +1,17 @@
 """Test-only inference with a single modality input (T1 or PET).
 
-기존 multi-modal 학습 ckpt를 그대로 로드한 뒤, evaluate 시에만 한쪽 modality를
-강제로 None으로 마스킹하여 단일 modality 성능을 측정한다.
+Loads an existing multi-modal training ckpt as-is, then masks one modality to None
+only during evaluation to measure single-modality performance.
 
-IMDL.forward(mri, pet)가 두 인자를 optional로 받으므로 추가 학습 없이 가능.
+Possible without extra training because IMDL.forward(mri, pet) takes both args as optional.
 
 Usage:
-    # T1만 사용해 평가
+    # Evaluate using T1 only
     python test_single_modality.py \
         --result-dir result/adnc_imdl_5fold \
         --modality t1
 
-    # PET만 사용해 평가, ckpt 이름 지정
+    # Evaluate using PET only, specifying ckpt names
     python test_single_modality.py \
         --result-dir result/mci_conv_ft_5fold \
         --modality pet \
@@ -35,7 +35,7 @@ from model import IMDL
 
 @torch.no_grad()
 def evaluate(model, dataloader, device, modality: str):
-    """modality ∈ {'t1', 'pet', 'both'}: 'both'면 원본과 동일."""
+    """modality ∈ {'t1', 'pet', 'both'}: 'both' is identical to the original."""
     model.eval()
     all_preds, all_labels, all_probs, all_losses = [], [], [], []
 
@@ -49,11 +49,11 @@ def evaluate(model, dataloader, device, modality: str):
             if pet is not None:
                 pet = pet.to(device)
 
-            # 단일 modality 마스킹
+            # Single modality masking
             use_mri = batch['has_mri'] and modality in ('t1', 'both')
             use_pet = batch['has_pet'] and modality in ('pet', 'both')
 
-            # 두 modality 모두 없는 샘플은 평가 불가 → skip
+            # Samples missing both modalities cannot be evaluated -> skip
             if not use_mri and not use_pet:
                 continue
 
@@ -109,18 +109,18 @@ def mean_std(values):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--result-dir', required=True,
-                   help='5-fold 결과 디렉터리 (예: result/adnc_imdl_5fold)')
+                   help='5-fold result directory (e.g. result/adnc_imdl_5fold)')
     p.add_argument('--modality', choices=['t1', 'pet', 'both'], required=True,
-                   help='inference 시 사용할 modality')
+                   help='modality to use during inference')
     p.add_argument('--folds', nargs='+',
                    default=['fold1', 'fold2', 'fold3', 'fold4', 'fold5'])
     p.add_argument('--ckpt-names', nargs='+', default=['best_model.pth'],
-                   help='평가할 ckpt 파일명 목록 (디렉터리당). '
-                        '예: best_model.pth / best_auc_model.pth best_acc_model.pth')
+                   help='list of ckpt filenames to evaluate (per directory). '
+                        'e.g. best_model.pth / best_auc_model.pth best_acc_model.pth')
     p.add_argument('--batch-size', type=int, default=6)
     p.add_argument('--num-workers', type=int, default=4)
     p.add_argument('--out-tag', type=str, default=None,
-                   help='출력 JSON 파일 prefix (기본: single_{modality})')
+                   help='output JSON file prefix (default: single_{modality})')
     args = p.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -140,7 +140,7 @@ def main():
         for ckpt_name in args.ckpt_names:
             ckpt_path = os.path.join(fold_dir, ckpt_name)
             if not os.path.exists(ckpt_path):
-                print(f'[{fold}] {ckpt_path} 없음 — skip')
+                print(f'[{fold}] {ckpt_path} not found — skip')
                 continue
             ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
             ckpt_args = ckpt['args']

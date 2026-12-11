@@ -1,12 +1,12 @@
 # scripts/posthoc_fusion_baselines.py
 # -*- coding: utf-8 -*-
 """
-Fusion baseline(mmFormer/ShaSpec/Flex-MoE) posthoc 평가.
-프로젝트 posthoc_fusion_eval.py 와 동일 규약:
-  - fold별 test 확률 수집 → default threshold 0.5 vs val-tuned threshold(F1 최대) 두 가지로 6-metric
+Posthoc evaluation of fusion baselines (mmFormer/ShaSpec/Flex-MoE).
+Same convention as the project's posthoc_fusion_eval.py:
+  - collect per-fold test probabilities → 6-metric at both default threshold 0.5 and val-tuned threshold (max F1)
   - 6-metric: acc, auc, bacc, sen, spe, f1
-  - modality 조합별(7개)로 각각 수행, 5-fold mean±std
-  - crossval 은 val=test 이므로 threshold 는 해당 fold test 에서 튜닝(프로젝트 관례 동일)
+  - run for each modality combination (7 total), 5-fold mean±std
+  - in crossval, val=test, so the threshold is tuned on that fold's test set (same project convention)
 
 Usage:
   python scripts/posthoc_fusion_baselines.py --method mmformer \
@@ -70,7 +70,7 @@ def main():
     if torch.cuda.is_available():
         torch.cuda.set_device(gpu)
 
-    combos = all_modality_combos(MODALITIES)  # [(name,set),...] 7개
+    combos = all_modality_combos(MODALITIES)  # [(name,set),...] 7 total
     # per-combo per-fold: default / tuned
     per = {name: {"default": [], "tuned": [], "thr": []} for name, _ in combos}
 
@@ -91,7 +91,7 @@ def main():
 
         for name, keep in combos:
             labels, probs = _collect_probs(model, loader, device, amp=False, keep=keep)
-            thr = tune_threshold(probs, labels)       # val=test (crossval 관례)
+            thr = tune_threshold(probs, labels)       # val=test (crossval convention)
             per[name]["default"].append(metrics6(probs, labels, 0.5))
             per[name]["tuned"].append(metrics6(probs, labels, thr))
             per[name]["thr"].append(thr)
@@ -116,7 +116,7 @@ def main():
             out["per_combo"].setdefault(name, {})[mode] = a
             cells = "".join(f"{a[m]['mean']*100:>6.1f}±{a[m]['std']*100:<5.1f}" for m in PMK)
             print(f"  {name:<14}" + cells)
-    # tuned threshold 평균
+    # mean of tuned thresholds
     out["tuned_threshold"] = {name: {"mean": float(np.mean(per[name]["thr"])),
                                      "per_fold": per[name]["thr"]}
                               for name, _ in combos if per[name]["thr"]}
@@ -126,7 +126,7 @@ def main():
 
     outpath = os.path.join(args.root, f"posthoc_summary_{args.method}.json")
     json.dump(out, open(outpath, "w"), indent=2)
-    print(f"저장 → {outpath}")
+    print(f"Saved → {outpath}")
 
 
 if __name__ == "__main__":

@@ -8,19 +8,20 @@ Wang et al., "Multi-Modal Learning with Missing Modality via Shared-Specific
 Feature Modelling", CVPR 2023.
 https://arxiv.org/abs/2307.14126  (official: github.com/billhhh/ShaSpec)
 
-설계 (논문 Fig.1/2, Eq.1-9):
+Design (paper Fig.1/2, Eq.1-9):
 
-  * Shared encoder  f_sha            : 모든 모달리티가 공유         x^(i) → r^(i)
-  * Specific encoder f_spec^(i)      : 모달리티별                   x^(i) → s^(i)
+  * Shared encoder  f_sha            : shared across all modalities   x^(i) → r^(i)
+  * Specific encoder f_spec^(i)      : per-modality                   x^(i) → s^(i)
   * Residual fusion                  : f^(i) = f_proj([r^(i); s^(i)]) + r^(i)   (Eq.2)
   * Missing modality generation      : f^(n) = mean_{i≠n} r^(i)                 (Eq.4)
-  * Prediction                       : 모든 f^(i) → FC 분류기                   (Eq.3)
+  * Prediction                       : all f^(i) → FC classifier                (Eq.3)
   * DCO (domain classification)      : s^(i) → modality id (CE)                 (Eq.5)
-  * DAO (distribution alignment)     : shared r^(i) 정렬. 본 구현은 BraTS 세팅과
-                                       동일한 L1 pairwise 변형 사용             (Eq.8)
+  * DAO (distribution alignment)     : align shared r^(i). This implementation
+                                       uses the same L1 pairwise variant as the
+                                       BraTS setting                            (Eq.8)
   * Total                            : L_task + α·L_dao + β·L_dco               (Eq.9)
 
-입력 x^(i) 는 pretrained encoder 의 modality CLS 벡터(B, D) 를 사용한다.
+Input x^(i) uses the modality CLS vector (B, D) from the pretrained encoder.
 """
 
 from typing import Dict, List, Optional
@@ -61,19 +62,19 @@ class ShaSpecClassifier(nn.Module):
         d = feat_dim or dim
         self.d = d
 
-        # 공유 encoder (모든 모달이 동일 파라미터 사용)
+        # shared encoder (all modalities use the same parameters)
         self.shared_encoder = _MLP(dim, dim, d, drop)
-        # 모달리티별 specific encoder
+        # per-modality specific encoder
         self.specific_encoder = nn.ModuleDict({
             m: _MLP(dim, dim, d, drop) for m in self.modalities
         })
         # residual fusion projection: [r; s] (2d) → d
         self.fusion_proj = nn.Linear(2 * d, d)
 
-        # 보조 분류기
+        # auxiliary classifier
         self.domain_classifier = nn.Linear(d, self.N)      # DCO: s → modality id
 
-        # 최종 prediction: 모든 모달 fused feature concat → FC
+        # final prediction: concat fused features of all modalities → FC
         self.head = nn.Sequential(
             nn.Dropout(drop),
             nn.Linear(self.N * d, d),
@@ -83,7 +84,7 @@ class ShaSpecClassifier(nn.Module):
 
     def forward(self, feats: Dict[str, torch.Tensor], labels: Optional[torch.Tensor] = None):
         """
-        feats: MultiModalBackbone.encode() 출력
+        feats: output of MultiModalBackbone.encode()
         Returns: (logits (B,C), aux_losses {"dco":..., "dao":...})
         """
         B = feats["t1_cls"].size(0)
@@ -98,23 +99,23 @@ class ShaSpecClassifier(nn.Module):
             r[m] = self.shared_encoder(x)            # (B, d)
             s[m] = self.specific_encoder[m](x)       # (B, d)
 
-        # ── valid 개수 (per sample) ──
+        # ── valid count (per sample) ──
         valid_stack = torch.stack([valid[m] for m in self.modalities], dim=1)  # (B, N)
         n_valid = valid_stack.float().sum(dim=1).clamp(min=1.0)                # (B,)
 
-        # 결측 생성용: 존재하는 모달의 shared feature 평균 (Eq.4)
+        # for missing generation: mean of shared features over present modalities (Eq.4)
         #   f^(n) = (1/|avail|) Σ_{i∈avail} r^(i)
         r_sum = torch.zeros(B, self.d, device=device)
         for m in self.modalities:
             r_sum = r_sum + r[m] * valid[m].float().unsqueeze(-1)
         r_mean_avail = r_sum / n_valid.unsqueeze(-1)                          # (B, d)
 
-        # ── Residual fusion (Eq.2) / 결측은 생성 (Eq.4) ──
+        # ── Residual fusion (Eq.2) / missing ones are generated (Eq.4) ──
         fused = []
         for m in self.modalities:
             f_present = self.fusion_proj(torch.cat([r[m], s[m]], dim=-1)) + r[m]  # (B, d)
             vm = valid[m].float().unsqueeze(-1)
-            f_m = f_present * vm + r_mean_avail * (1.0 - vm)   # 존재→fusion, 결측→생성
+            f_m = f_present * vm + r_mean_avail * (1.0 - vm)   # present→fusion, missing→generated
             fused.append(f_m)
         fused_cat = torch.cat(fused, dim=-1)                   # (B, N*d)
 
@@ -123,7 +124,7 @@ class ShaSpecClassifier(nn.Module):
         # ── Auxiliary losses ──
         aux: Dict[str, torch.Tensor] = {}
 
-        # DCO: specific feature 로 modality 분류 (존재하는 모달만) (Eq.5)
+        # DCO: classify modality from the specific feature (present modalities only) (Eq.5)
         dco_logits, dco_targets = [], []
         for mi, m in enumerate(self.modalities):
             idx = torch.where(valid[m])[0]
@@ -133,9 +134,9 @@ class ShaSpecClassifier(nn.Module):
         if dco_logits:
             aux["dco"] = F.cross_entropy(torch.cat(dco_logits, 0), torch.cat(dco_targets, 0))
 
-        # DAO: shared feature L1 정렬 (Eq.8 / 원문 train_SS.py).
-        #   원문은 cyclic consecutive pair 합: L1(r0,r1)+L1(r1,r2)+...+L1(r_{N-1},r0)
-        #   둘 다 존재하는 샘플만 사용.
+        # DAO: L1 alignment of shared features (Eq.8 / original train_SS.py).
+        #   original sums over cyclic consecutive pairs: L1(r0,r1)+L1(r1,r2)+...+L1(r_{N-1},r0)
+        #   use only samples where both are present.
         dao_terms = []
         mods = self.modalities
         for a in range(self.N):

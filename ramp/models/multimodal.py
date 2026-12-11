@@ -14,13 +14,13 @@ from .heads import ProjectionHead, ClassifierHead, VarLenTransformerClassifier, 
 
 class MultiModalStage2Model(nn.Module):
     """
-    Stage2 모델(업데이트)
-      - recon_branch="cls":  각 모달 마지막 hook-layer CLS 3개를 (B,3,D)로 모아 latent MAE 복원
-      - recon_branch="patch": 각 모달의 patch/sequence 토큰을 concat해 (B,T,D)로 latent MAE 복원
-      - patch_feature_mae:  모달리티별 독립 decoder로 중간 layer patch features 복원
-                            t1_token_mask / pet_token_mask가 전달될 때만 활성화
-      - raw_pixel_mae:      모달리티별 독립 decoder로 raw pixel patch 복원
-                            recon_branch="raw" + t1_token_mask/pet_token_mask 전달 시 활성화
+    Stage2 model (updated)
+      - recon_branch="cls":  gather each modality's last hook-layer CLS (3 of them) into (B,3,D) for latent MAE reconstruction
+      - recon_branch="patch": concat each modality's patch/sequence tokens into (B,T,D) for latent MAE reconstruction
+      - patch_feature_mae:  reconstruct intermediate-layer patch features with per-modality independent decoders
+                            active only when t1_token_mask / pet_token_mask are provided
+      - raw_pixel_mae:      reconstruct raw pixel patches with per-modality independent decoders
+                            active when recon_branch="raw" + t1_token_mask/pet_token_mask are provided
     """
     def __init__(
         self,
@@ -71,25 +71,25 @@ class MultiModalStage2Model(nn.Module):
         input_mask: Optional[torch.Tensor] = None,
         recon_branch: str = "cls",
         patch_mask: Optional[torch.Tensor] = None,
-        t1_token_mask: Optional[torch.Tensor] = None,   # (B, N_t1) bool, PatchFeatureMAE용
-        pet_token_mask: Optional[torch.Tensor] = None,  # (B, N_pet) bool, PatchFeatureMAE용
+        t1_token_mask: Optional[torch.Tensor] = None,   # (B, N_t1) bool, for PatchFeatureMAE
+        pet_token_mask: Optional[torch.Tensor] = None,  # (B, N_pet) bool, for PatchFeatureMAE
         cross_modal: bool = True,                        # CrossModalPatchMAE: warmup=False
     ):
         """
-        input_mask:     (B,3,D)  recon_branch="cls"에서 사용
-        patch_mask:     (B,T,D)  recon_branch="patch"/"slice"에서 사용
-        t1_token_mask:  (B,N_t1) PatchFeatureMAE — 두 mask가 모두 제공될 때만 활성화
+        input_mask:     (B,3,D)  used with recon_branch="cls"
+        patch_mask:     (B,T,D)  used with recon_branch="patch"/"slice"
+        t1_token_mask:  (B,N_t1) PatchFeatureMAE — active only when both masks are provided
         pet_token_mask: (B,N_pet) PatchFeatureMAE
 
-        반환:
-          - (feats, cls_tokens, None)          — no-recon 모드
-          - (feats, cls_tokens, mae_pred)      — latent MAE 모드 (기존)
-          - (feats, cls_tokens, mae_output_dict) — patch_feature_mae / raw_pixel_mae 모드
+        Returns:
+          - (feats, cls_tokens, None)          — no-recon mode
+          - (feats, cls_tokens, mae_pred)      — latent MAE mode (legacy)
+          - (feats, cls_tokens, mae_output_dict) — patch_feature_mae / raw_pixel_mae mode
         """
         return_slices = (recon_branch in ("slice", "raw"))
 
-        # patch_feature_mae가 있으면 target_layer의 patch tokens도 추출
-        # raw_pixel_mae는 intermediate feature 불필요 → return_patch_at=None
+        # if patch_feature_mae exists, also extract target_layer patch tokens
+        # raw_pixel_mae needs no intermediate feature → return_patch_at=None
         return_patch_at = (
             self.target_layer
             if (self.patch_feature_mae is not None
@@ -118,7 +118,7 @@ class MultiModalStage2Model(nn.Module):
             if self.snp_contrastive:
                 feats[f"snp_L{L}"] = self.proj["snp"](snp_out.cls_feats[i])
 
-        # 가장 마지막 hook layer의 CLS를 latent token으로 사용
+        # use the CLS of the very last hook layer as the latent token
         idx_last = len(self.hook_layers) - 1
         t1_cls12 = t1_out.cls_feats[idx_last]
         pet_cls12 = pet_out.cls_feats[idx_last]
@@ -127,8 +127,8 @@ class MultiModalStage2Model(nn.Module):
             cls_list.append(snp_out.cls_feats[idx_last])
         cls_tokens = torch.stack(cls_list, dim=1)  # (B, 2or3, D)
 
-        # ── RawPixelMAE 분기 (recon_branch="raw") ─────────────────────
-        # 항상 per-slice 처리. raw pixel patch를 target으로 사용.
+        # ── RawPixelMAE branch (recon_branch="raw") ─────────────────────
+        # always per-slice processing. uses raw pixel patches as target.
         if (
             self.raw_pixel_mae is not None
             and recon_branch == "raw"
@@ -137,8 +137,8 @@ class MultiModalStage2Model(nn.Module):
         ):
             if t1_out.last_hidden_slices is None or pet_out.last_hidden_slices is None:
                 raise RuntimeError(
-                    "last_hidden_slices is None — recon_branch='raw'는 "
-                    "return_slices=True를 지원하는 2D encoder(BioMedCLIP2D, DINOv2_2D)에서만 사용 가능합니다."
+                    "last_hidden_slices is None — recon_branch='raw' "
+                    "is only usable with 2D encoders (BioMedCLIP2D, DINOv2_2D) that support return_slices=True."
                 )
 
             B = t1_out.last_hidden.size(0)
@@ -193,9 +193,9 @@ class MultiModalStage2Model(nn.Module):
             }
             return feats, cls_tokens, mae_output
 
-        # ── PatchFeatureMAE 분기 ──────────────────────────────────────
-        # t1_token_mask / pet_token_mask가 모두 제공된 경우에만 활성화.
-        # --no-recon이거나 mask 미제공 시 아래 기존 latent MAE 분기로 fall-through.
+        # ── PatchFeatureMAE branch ──────────────────────────────────────
+        # active only when both t1_token_mask / pet_token_mask are provided.
+        # with --no-recon or no mask, fall through to the legacy latent MAE branch below.
         if (
             self.patch_feature_mae is not None
             and t1_token_mask is not None
@@ -203,21 +203,21 @@ class MultiModalStage2Model(nn.Module):
         ):
             if t1_out.patch_hidden is None or pet_out.patch_hidden is None:
                 raise RuntimeError(
-                    f"patch_hidden is None — encoder에 return_patch_at={self.target_layer}이 "
-                    "전달되지 않았습니다. target_layer가 encoder depth 범위 내인지 확인하세요."
+                    f"patch_hidden is None — return_patch_at={self.target_layer} was "
+                    "not passed to the encoder. Check that target_layer is within the encoder depth range."
                 )
 
-            B = t1_out.last_hidden.size(0)  # 원본 batch size (항상 B)
+            B = t1_out.last_hidden.size(0)  # original batch size (always B)
 
             if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
-                # per-slice: (B*D, N, 768) — 각 slice 독립 처리
-                # _build_token_masks()가 이미 (B*D, N) 마스크를 반환하므로 확장 불필요
+                # per-slice: (B*D, N, 768) — each slice processed independently
+                # _build_token_masks() already returns (B*D, N) masks, so no expansion needed
                 t1_input     = t1_out.last_hidden_slices    # (B*D_t1, N_t1, 768)
                 t1_target    = t1_out.patch_hidden_slices   # (B*D_t1, N_t1, 768) detached
                 t1_mask_used = t1_token_mask                # (B*D_t1, N_t1)
                 D_t1 = t1_out.num_slices
             else:
-                # averaged (기본): (B, N, 768)
+                # averaged (default): (B, N, 768)
                 t1_input    = t1_out.last_hidden[:, 1:, :]
                 t1_target   = t1_out.patch_hidden[:, 1:, :]
                 t1_mask_used = t1_token_mask
@@ -235,7 +235,7 @@ class MultiModalStage2Model(nn.Module):
             snp_cls = snp_out.cls_feats[idx_last] if self.use_snp else None
 
             if recon_branch == "slice" and t1_out.last_hidden_slices is not None:
-                # D_t1 ≠ D_pet 가능 → _decode_one을 모달리티별 개별 호출
+                # D_t1 ≠ D_pet possible → call _decode_one per modality separately
                 snp_t1 = snp_pet = None
                 if snp_cls is not None:
                     snp_t1 = snp_cls.unsqueeze(1).expand(B, D_t1, -1).reshape(B * D_t1, -1)
@@ -265,9 +265,9 @@ class MultiModalStage2Model(nn.Module):
             }
             return feats, cls_tokens, mae_output
 
-        # ── CrossModalPatchMAE 분기 (shared encoder + split decoder) ──
-        # SNP는 prior: warmup(cross_modal=False)에서 제외, post-warmup에서만 참여
-        # T1/PET만 복원 대상
+        # ── CrossModalPatchMAE branch (shared encoder + split decoder) ──
+        # SNP is a prior: excluded during warmup (cross_modal=False), participates only post-warmup
+        # only T1/PET are reconstruction targets
         if self.cross_modal_mae is not None:
             if recon_branch in ("patch", "slice"):
                 if patch_mask is None:
@@ -289,14 +289,14 @@ class MultiModalStage2Model(nn.Module):
                 n_pet = pet_patch.size(1)
 
                 # patch_mask: (B, T, D) where T = n_t1 + n_pet (+ n_snp for LatentMAE)
-                # CrossModalMAE는 T1/PET만 복원 → mask를 T1/PET 부분만 분리
+                # CrossModalMAE reconstructs only T1/PET → split out just the T1/PET parts of the mask
                 t1_mask = patch_mask[:, :n_t1, :]
                 pet_mask = patch_mask[:, n_t1:n_t1 + n_pet, :]
 
                 t1_mod_ids = torch.zeros((B, n_t1), dtype=torch.long, device=device)
                 pet_mod_ids = torch.ones((B, n_pet), dtype=torch.long, device=device)
 
-                # SNP prior (cross_modal=True일 때만 사용)
+                # SNP prior (used only when cross_modal=True)
                 snp_tokens = snp_mod_ids = None
                 if self.use_snp and snp_out is not None:
                     snp_tokens = snp_out.last_hidden
@@ -310,16 +310,16 @@ class MultiModalStage2Model(nn.Module):
                     cross_modal=cross_modal,
                 )
 
-                # T1+PET concat으로 반환 (dimwise_recon_loss 호환)
+                # return as T1+PET concat (dimwise_recon_loss compatible)
                 recon_tokens = torch.cat([t1_patch, pet_patch], dim=1)
-                # decoder forward는 위에서 non-detached로 이미 끝남 → encoder gradient는 decoder input 경로로 유지
+                # decoder forward already done above with non-detached input → encoder gradient flows through the decoder input path
                 if self.detach_recon_target:
                     recon_tokens = recon_tokens.detach()
                 mae_pred = torch.cat([t1_pred, pet_pred], dim=1)
                 loss_mask = torch.cat([t1_mask, pet_mask], dim=1)
                 return feats, recon_tokens, mae_pred, loss_mask
 
-            # cls 모드
+            # cls mode
             n_img = 2  # T1 + PET
             t1_cls = cls_tokens[:, :1, :]
             pet_cls = cls_tokens[:, 1:2, :]
@@ -347,7 +347,7 @@ class MultiModalStage2Model(nn.Module):
             loss_mask = torch.cat([t1_mask_cls, pet_mask_cls], dim=1)
             return feats, recon_tokens, mae_pred, loss_mask
 
-        # ── 기존: --no-recon 모드 ──────────────────────────────────────
+        # ── legacy: --no-recon mode ──────────────────────────────────────
         if self.latent_mae is None and self.cross_modal_mae is None:
             return feats, cls_tokens, None
 
@@ -381,8 +381,8 @@ class MultiModalStage2Model(nn.Module):
             mod_ids = torch.cat(id_list, dim=1)
 
             mae_pred = self.latent_mae(tokens=tokens, mask=patch_mask, mod_ids=mod_ids)  # (B, T, D)
-            # decoder는 이미 non-detached tokens로 forward됨 → encoder gradient는 decoder input 경로로 유지
-            # detach_recon_target=True면 target 경로(MSE의 두 번째 인자)만 stop-gradient → collapse 방지
+            # decoder already forwarded with non-detached tokens → encoder gradient flows through the decoder input path
+            # if detach_recon_target=True, only the target path (second MSE argument) is stop-gradient → prevents collapse
             tokens_target = tokens.detach() if self.detach_recon_target else tokens
             return feats, tokens_target, mae_pred
 
@@ -393,12 +393,12 @@ class MultiModalStage2Model(nn.Module):
 
 class MultiModalStage3Classifier(nn.Module):
     """
-    Stage2 모델 위에 올리는 분류기. 진단(이진 분류) 파인튜닝용.
+    Classifier placed on top of the Stage2 model. For diagnosis (binary classification) finetuning.
 
-    - mode "transformer": 각 인코더 12층 CLS 토큰을 입력으로, 가변 길이(누락 모달 제외) Transformer
-                         → 일부 모달리티 누락 시에도 존재하는 모달만으로 예측
-    - mode "mae": Latent MAE 복원 출력(mae_pred)을 flatten 후 linear로 분류
-    - mode "concat": 인코더 12층 CLS 토큰(tokens)을 concat 후 linear (기존 호환)
+    - mode "transformer": takes each encoder's 12th-layer CLS tokens as input, variable-length (missing modalities excluded) Transformer
+                         → predicts from available modalities only, even when some are missing
+    - mode "mae": flatten the Latent MAE reconstruction output (mae_pred) then classify with a linear layer
+    - mode "concat": concat the encoders' 12th-layer CLS tokens then linear (legacy compatible)
     """
 
     def __init__(
@@ -442,9 +442,9 @@ class MultiModalStage3Classifier(nn.Module):
         mask_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
-        mask_tokens: (B, 3, D) True=해당 위치 마스크(실제 missing 반영).
-                     None이면 batch의 missing 플래그로 생성.
-        반환: logits (B, num_classes)
+        mask_tokens: (B, 3, D) True=mask at that position (reflects actual missing).
+                     If None, generated from the batch's missing flags.
+        Returns: logits (B, num_classes)
         """
         B = batch["t1"].size(0)
         D = self.embed_dim

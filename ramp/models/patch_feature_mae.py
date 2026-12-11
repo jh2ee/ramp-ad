@@ -3,20 +3,20 @@
 """
 Patch-level intermediate feature reconstruction MAE.
 
-설계 원칙:
-  - T1/PET 각각 독립 ModalityDecoder (modality-specific)
-  - SNP: reconstruction 대상 아님. FiLM conditioning으로만 사용.
-  - 복원 target: encoder 중간 layer(target_layer)의 patch features
-    → final-layer CLS보다 공간 지역성이 풍부한 표현
-  - loss: masked patch 위치에서만 MSE 계산 (visible 위치 제외)
+Design principles:
+  - Independent ModalityDecoder for each of T1/PET (modality-specific)
+  - SNP: not a reconstruction target. Used only for FiLM conditioning.
+  - Reconstruction target: patch features from an intermediate encoder layer (target_layer)
+    -> a representation richer in spatial locality than the final-layer CLS
+  - loss: MSE computed only at masked patch positions (visible positions excluded)
 
 SNP FiLM conditioning (snp_conditioning=True):
-  z_snp → (gamma, beta) → x' = (1 + gamma) * x + beta
-  disease prior로 T1/PET 복원을 조건화.
+  z_snp -> (gamma, beta) -> x' = (1 + gamma) * x + beta
+  Conditions T1/PET reconstruction on the disease prior.
 
-Extensibility (향후):
+Extensibility (future):
   - cross-modal conditional reconstruction
-  - ROI-weighted loss (hippocampus, temporal 등)
+  - ROI-weighted loss (hippocampus, temporal, etc.)
 """
 
 from typing import Optional, Tuple
@@ -26,13 +26,13 @@ import torch.nn as nn
 
 class ModalityDecoder(nn.Module):
     """
-    경량 Transformer decoder — T1 또는 PET 단독 사용.
+    Lightweight Transformer decoder — used by T1 or PET alone.
 
-    depth=2로 의도적으로 얕게 설계.
-    깊은 decoder는 encoder가 좋은 표현을 학습하지 않아도
-    복원이 가능하게 하므로 비효율적 (encoder regularization 효과 감소).
+    Intentionally shallow with depth=2.
+    A deep decoder can reconstruct even when the encoder does not learn good
+    representations, which is inefficient (it weakens the encoder regularization effect).
 
-    norm_first=True (Pre-LN): 깊이가 얕을 때 더 안정적인 학습.
+    norm_first=True (Pre-LN): more stable training at shallow depth.
     """
 
     def __init__(
@@ -55,7 +55,7 @@ class ModalityDecoder(nn.Module):
         self.pred = nn.Linear(dim, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (B, N, D) → (B, N, D)"""
+        """x: (B, N, D) -> (B, N, D)"""
         return self.pred(self.blocks(x))
 
 
@@ -65,11 +65,11 @@ class PatchFeatureMAE(nn.Module):
 
     Args:
         dim:               encoder hidden dim (default 768)
-        decoder_depth:     decoder transformer depth (default 2, 의도적으로 얕게)
+        decoder_depth:     decoder transformer depth (default 2, intentionally shallow)
         decoder_heads:     decoder attention heads
-        decoder_mlp_ratio: decoder FFN 비율
-        snp_conditioning:  SNP CLS → FiLM conditioning on/off
-        shared_decoder:    T1/PET 동일 decoder 사용 (ablation용)
+        decoder_mlp_ratio: decoder FFN ratio
+        snp_conditioning:  SNP CLS -> FiLM conditioning on/off
+        shared_decoder:    use the same decoder for T1/PET (for ablation)
     """
 
     def __init__(
@@ -85,13 +85,13 @@ class PatchFeatureMAE(nn.Module):
         self.dim = dim
         self.snp_conditioning = snp_conditioning
 
-        # Learnable mask token (모달리티 공유)
+        # Learnable mask token (shared across modalities)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
-        # Decoder 위치 임베딩
-        # mask_token에는 위치 정보가 없으므로 decoder input에 반드시 추가
-        self._max_patches = 2048  # 3D ViT 최대 patch 수 (729) + 여유
+        # Decoder positional embedding
+        # mask_token has no positional information, so it must be added to the decoder input
+        self._max_patches = 2048  # max patch count of 3D ViT (729) + headroom
         self.dec_pos_embed = nn.Parameter(torch.zeros(1, self._max_patches, dim))
         nn.init.trunc_normal_(self.dec_pos_embed, std=0.02)
 
@@ -115,7 +115,7 @@ class PatchFeatureMAE(nn.Module):
     def _apply_film(self, x: torch.Tensor, snp_feat: torch.Tensor) -> torch.Tensor:
         """
         FiLM: x = (1 + gamma(snp)) * x + beta(snp)
-        snp_feat: (B, D) → gamma/beta: (B, 1, D) for broadcasting
+        snp_feat: (B, D) -> gamma/beta: (B, 1, D) for broadcasting
         """
         gamma = self.snp_gamma(snp_feat).unsqueeze(1)  # (B, 1, D)
         beta  = self.snp_beta(snp_feat).unsqueeze(1)   # (B, 1, D)
@@ -129,17 +129,17 @@ class PatchFeatureMAE(nn.Module):
         snp_feat: Optional[torch.Tensor],  # (B, D) or None
     ) -> torch.Tensor:
         """
-        Masked 위치를 mask_token으로 치환 후 decoder 통과.
-        반환: (B, N, D) — 전체 위치에 대한 예측 (loss는 masked 위치만)
+        Replace masked positions with mask_token, then pass through the decoder.
+        Returns: (B, N, D) — predictions for all positions (loss uses masked positions only)
         """
         B, N, D = patches.shape
         mask_exp = mask.unsqueeze(-1)               # (B, N, 1)
         mask_tok = self.mask_token.expand(B, N, D)  # (B, N, D)
 
-        # Masked 위치 치환
+        # Replace masked positions
         x = torch.where(mask_exp, mask_tok, patches)
 
-        # Decoder 위치 임베딩
+        # Decoder positional embedding
         x = x + self.dec_pos_embed[:, :N, :]
 
         # SNP conditioning

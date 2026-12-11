@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 def seed_everything(seed: int = 42):
-    """재현성을 위한 시드 고정."""
+    """Fix seeds for reproducibility."""
     random.seed(seed)
     np.random.seed(seed)
     os.environ["PYTHONHASHSEED"] = str(seed)
@@ -15,6 +15,6 @@ def seed_everything(seed: int = 42):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    # 아래는 성능/재현성 trade-off가 있음
+    # the following has a performance/reproducibility trade-off
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False

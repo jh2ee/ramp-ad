@@ -10,13 +10,13 @@ from torch.utils.data import Dataset
 
 class MultiModalCSVDataset(Dataset):
     """
-    CSV 기반 멀티모달 데이터셋(업데이트 버전)
+    CSV-based multimodal dataset (updated version)
 
-    지원 컬럼:
+    Supported columns:
       - t1_path
       - pet_path
       - snp (subject id)
-      - label (downstream에서 사용, optional)
+      - label (used downstream, optional)
     """
     def __init__(
         self,
@@ -79,9 +79,9 @@ class MultiModalCSVDataset(Dataset):
 
     def _get_snp_sequences(self, subject_id: Any) -> List[str]:
         """
-        subject_id에 해당하는 gene 서열 목록을 반환.
-        gene_order 순서를 유지하며, 서열이 없는 gene은 빈 문자열("")로 채움.
-        반환값: List[str], 길이 = len(genes_to_use)
+        Return the list of gene sequences for the given subject_id.
+        Preserves gene_order order; genes with no sequence are filled with an empty string ("").
+        Returns: List[str], length = len(genes_to_use)
         """
         if self._is_missing(subject_id):
             return []
@@ -106,13 +106,13 @@ class MultiModalCSVDataset(Dataset):
         else:
             genes_to_use = gene_names
 
-        # gene_order 순서 유지, 없는 gene은 빈 문자열로 채움
+        # preserve gene_order order; fill missing genes with an empty string
         ordered_seqs = [gene_to_seq.get(gene, "").strip() for gene in genes_to_use]
 
         return ordered_seqs
 
     def get_full_modal_indices(self) -> List[int]:
-        """t1, pet, snp 모두 존재하는 샘플의 positional index 목록을 반환."""
+        """Return the list of positional indices of samples that have t1, pet, and snp all present."""
         indices = []
         for i in range(len(self.df)):
             row = self.df.iloc[i]
@@ -126,7 +126,7 @@ class MultiModalCSVDataset(Dataset):
         return indices
 
     def get_imaging_full_indices(self) -> List[int]:
-        """t1, pet 모두 존재하는 샘플의 index 목록 (SNP 무관)."""
+        """Return the list of indices of samples that have both t1 and pet present (regardless of SNP)."""
         indices = []
         for i in range(len(self.df)):
             row = self.df.iloc[i]
@@ -146,7 +146,7 @@ class MultiModalCSVDataset(Dataset):
         t1_path = row.get(self.t1_col, "")
         pet_path = row.get(self.pet_col, "")
         label = row.get(self.label_col, 0)
-        ptid  = str(row.get("ptid", idx)).strip()  # subject id (없으면 index)
+        ptid  = str(row.get("ptid", idx)).strip()  # subject id (index if absent)
 
         snp_sequences = self._get_snp_sequences(row.get(self.snp_col, ""))
         missing_t1 = self._is_missing(t1_path)
@@ -159,10 +159,10 @@ class MultiModalCSVDataset(Dataset):
             "missing_t1": missing_t1,
             "missing_pet": missing_pet,
             "missing_snp": missing_snp,
-            "snp_sequences": snp_sequences,  # List[str], gene별 서열
+            "snp_sequences": snp_sequences,  # List[str], per-gene sequences
         }
-        # missing modality는 key를 dict에서 제외 →
-        # MONAI LoadImaged(allow_missing_keys=True)가 올바르게 skip하도록
+        # exclude the key from the dict for a missing modality ->
+        # so MONAI LoadImaged(allow_missing_keys=True) skips it correctly
         if not missing_t1:
             sample["t1"] = str(t1_path)
         if not missing_pet:
@@ -194,8 +194,8 @@ class MultiModalCSVDataset(Dataset):
         if label in label_map:
             return label_map[label]
 
-        # "0", "1" 같은 문자열도 허용
+        # also allow strings like "0", "1"
         try:
             return int(label)
         except ValueError:
-            raise ValueError(f"지원하지 않는 label 값입니다: {label}")
+            raise ValueError(f"Unsupported label value: {label}")

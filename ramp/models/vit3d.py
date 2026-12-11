@@ -74,9 +74,9 @@ class PatchEmbed3D(nn.Module):
 
 class ViT3D(nn.Module):
     """
-    3D ViT-Base(초안).
-    - 중간 레이어 출력(hidden states)을 리스트로 반환할 수 있음
-    - hook_layers=[6,9,12] 등에서 CLS token 임베딩을 뽑아 contrastive에 사용
+    3D ViT-Base (draft).
+    - Can return intermediate-layer outputs (hidden states) as a list
+    - Extract CLS token embeddings at e.g. hook_layers=[6,9,12] for contrastive use
     """
     def __init__(
         self,
@@ -97,7 +97,7 @@ class ViT3D(nn.Module):
 
         self.patch_embed = PatchEmbed3D(in_chans, embed_dim, patch_size)
 
-        # 패치 개수 계산(정확히 나누어 떨어진다고 가정; 실제로는 transforms에서 pad/crop으로 맞춤)
+        # Compute patch count (assumes exact divisibility; in practice matched via pad/crop in transforms)
         n_patches = (img_size[0] // patch_size[0]) * (img_size[1] // patch_size[1]) * (img_size[2] // patch_size[2])
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
@@ -109,14 +109,14 @@ class ViT3D(nn.Module):
             for _ in range(depth)
         ])
         self.norm = nn.LayerNorm(embed_dim)
-        self.use_grad_ckpt = False   # grad checkpointing (기본 off, 하위호환)
+        self.use_grad_ckpt = False   # grad checkpointing (off by default, backward compatible)
 
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.cls_token, std=0.02)
 
     def forward(self, x, return_hidden_states: bool = False):
         """
-        return_hidden_states=True이면 각 block output을 리스트로 반환.
+        If return_hidden_states=True, returns each block's output as a list.
         """
         B = x.size(0)
         x = self.patch_embed(x)  # (B, N, C)
@@ -138,15 +138,15 @@ class ViT3D(nn.Module):
         x = self.norm(x)
 
         if return_hidden_states:
-            # norm 이후 값을 마지막 hidden으로 반영하고 싶으면 아래처럼 조정 가능
-            # 여기서는 blocks output 기준으로 둠
+            # To use the post-norm value as the last hidden, adjust as below
+            # Here we keep it based on the blocks output
             return x, hiddens
         return x
 
     def forward_patch_embeds(self, patch_embeds: torch.Tensor):
         """
-        이미 계산된 patch embedding (B, N, C)을 받아 CLS+pos+blocks+norm 수행.
-        MIM 등에서 마스킹된 patch embedding을 넣을 때 사용.
+        Takes precomputed patch embeddings (B, N, C) and runs CLS+pos+blocks+norm.
+        Used when feeding masked patch embeddings, e.g. in MIM.
         """
         B = patch_embeds.size(0)
         cls = self.cls_token.expand(B, -1, -1)

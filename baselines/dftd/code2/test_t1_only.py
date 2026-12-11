@@ -1,10 +1,10 @@
 """DFTD T1-only inference (5-fold).
 
-DFTD의 student branch는 본래 PET가 missing인 샘플에도 T1만으로 분류 가능하도록
-설계되어 있다([train.py:evaluate]). 이 스크립트는 학습된 ckpt를 그대로 로드하고
-모든 샘플의 PET를 강제로 None으로 마스킹한 뒤 student branch logits로 평가한다.
+DFTD's student branch is designed to classify using T1 alone even for samples with
+missing PET ([train.py:evaluate]). This script loads a trained ckpt as-is, forces all
+samples' PET to None (masking), then evaluates using the student branch logits.
 
-PET-only는 m_rad가 t1을 primary(f_a)로 받는 비대칭 구조라 지원하지 않는다.
+PET-only is not supported because m_rad takes t1 as the primary (f_a) in an asymmetric structure.
 
 Usage:
     CUDA_VISIBLE_DEVICES=3 python test_t1_only.py \
@@ -29,7 +29,7 @@ from dataset import MultimodalDataset
 
 
 def collate_fn(batch):
-    """train.py collate_fn 그대로 — PET이 일부 None일 때 None 반환."""
+    """Same as train.py collate_fn — returns None when some PET entries are None."""
     t1s, pets, labels = zip(*batch)
     t1s = torch.stack(t1s)
     labels = torch.stack(labels)
@@ -42,7 +42,7 @@ def collate_fn(batch):
 
 @torch.no_grad()
 def evaluate_t1_only(m_rad, m_iid, loader, device):
-    """모든 샘플에서 pet=None 강제 → student branch logits 평가."""
+    """Force pet=None for all samples -> evaluate using student branch logits."""
     m_rad.eval()
     m_iid.eval()
     all_probs, all_labels, all_losses = [], [], []
@@ -51,7 +51,7 @@ def evaluate_t1_only(m_rad, m_iid, loader, device):
         t1 = t1.to(device)
         labels = labels.to(device)
 
-        # PET 무시 — student branch만
+        # Ignore PET — student branch only
         rad = m_rad(t1)
         f_a, c_a = rad['f_a'], rad['c_a']
         iid = m_iid(f_a, c_a, f_b=None, c_b=None)
@@ -100,40 +100,40 @@ def mean_std(values):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--result-dir', required=True,
-                   help='5-fold 결과 디렉터리 (예: result/mci_conv_5fold)')
+                   help='5-fold result directory (e.g. result/mci_conv_5fold)')
     p.add_argument('--ckpt-names', nargs='+', default=['best_stage2.pth'],
-                   help='평가할 ckpt 파일명들 (기본: best_stage2.pth). '
-                        '예: best_stage2.pth best_stage1.pth best_acc_stage1.pth best_auc_stage1.pth')
+                   help='ckpt filenames to evaluate (default: best_stage2.pth). '
+                        'e.g. best_stage2.pth best_stage1.pth best_acc_stage1.pth best_auc_stage1.pth')
     p.add_argument('--folds', nargs='+',
                    default=['fold1', 'fold2', 'fold3', 'fold4', 'fold5'])
     p.add_argument('--batch-size', type=int, default=8)
     p.add_argument('--num-workers', type=int, default=4)
     p.add_argument('--mode', default='all', choices=['all', 'complete', 'incomplete'],
-                   help='dataset 필터링. all=전체, complete=둘 다 있음, incomplete=T1만 있음 (PET 무관)')
-    p.add_argument('--out-tag', default='t1_only', help='출력 JSON prefix')
+                   help='dataset filtering. all=all, complete=both present, incomplete=T1 only (PET irrelevant)')
+    p.add_argument('--out-tag', default='t1_only', help='output JSON prefix')
     args = p.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'[device] {device}')
-    print(f'[modality] T1-only (PET 강제 None)')
+    print(f'[modality] T1-only (PET forced to None)')
 
     metric_keys = ['loss', 'acc', 'auc', 'bacc', 'sen', 'spe', 'f1']
     summary = {}
-    # ckpt별 fold 결과 누적
+    # Accumulate fold results per ckpt
     agg = {ck: {k: [] for k in metric_keys} for ck in args.ckpt_names}
 
     for fold in args.folds:
         fold_dir = os.path.join(args.result_dir, fold)
         args_path = os.path.join(fold_dir, 'args.json')
         if not os.path.exists(args_path):
-            print(f'[{fold}] args.json 없음 — skip')
+            print(f'[{fold}] args.json not found — skip')
             continue
 
         with open(args_path) as f:
             train_args = json.load(f)
         test_csv = train_args.get('test_csv') or train_args.get('val_csv')
         if not test_csv:
-            print(f'[{fold}] args.json에 test_csv/val_csv 없음 — skip')
+            print(f'[{fold}] no test_csv/val_csv in args.json — skip')
             continue
 
         ds_test = MultimodalDataset(test_csv, mode=args.mode)
@@ -146,7 +146,7 @@ def main():
         for ckpt_name in args.ckpt_names:
             ckpt_path = os.path.join(fold_dir, ckpt_name)
             if not os.path.exists(ckpt_path):
-                print(f'[{fold}] {ckpt_name} 없음 — skip')
+                print(f'[{fold}] {ckpt_name} not found — skip')
                 continue
 
             m_rad = M_RAD().to(device)

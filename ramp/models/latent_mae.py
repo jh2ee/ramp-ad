@@ -7,10 +7,10 @@ import torch.nn as nn
 
 class LatentMAE(nn.Module):
     """
-    latent vector(토큰) 자체를 복원하는 MAE
-      - 입력: tokens (B,M,D)  (CLS 3개 또는 patch/sequence 토큰 concat 등)
-      - 마스크: mask (B,M,D)  True=가림(복원 대상)
-      - real missing은 trainer에서 mask는 True로 주더라도 loss에서 제외 가능
+    MAE that reconstructs the latent vectors (tokens) themselves.
+      - Input: tokens (B,M,D)  (e.g., 3 CLS tokens, or concatenated patch/sequence tokens)
+      - Mask: mask (B,M,D)  True = masked (reconstruction target)
+      - For real-missing cases, the trainer may set mask=True but still exclude them from the loss
     """
 
     def __init__(
@@ -25,7 +25,7 @@ class LatentMAE(nn.Module):
     ):
         super().__init__()
 
-        # enc_depth / dec_depth 미지정 시 depth로 fallback (하위 호환)
+        # Fall back to depth when enc_depth / dec_depth are unspecified (backward compatibility)
         enc_depth = enc_depth if enc_depth is not None else depth
         dec_depth = dec_depth if dec_depth is not None else depth
 
@@ -45,23 +45,23 @@ class LatentMAE(nn.Module):
         )
         self.decoder = nn.TransformerEncoder(dec_layer, num_layers=dec_depth)
 
-        # 모달리티 임베딩 (0:t1, 1:pet, 2:snp)
+        # Modality embedding (0:t1, 1:pet, 2:snp)
         self.num_modalities = num_modalities
         self.mod_embed = nn.Embedding(num_modalities, dim)
 
-        # dim-wise 마스크 치환용 learnable 벡터
+        # Learnable vector used to replace dim-wise masked entries
         self.mask_embed = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_embed, std=0.02)
 
-        # 최종 예측(복원) 헤드
+        # Final prediction (reconstruction) head
         self.pred = nn.Linear(dim, dim)
 
     def forward(self, tokens: torch.Tensor, mask: torch.Tensor, mod_ids: Optional[torch.Tensor] = None):
         """
         tokens: (B,M,D)
-        mask:   (B,M,D) True면 해당 dim을 mask_embed로 치환
-        mod_ids: (B,M) 각 토큰의 모달리티 id (0..num_modalities-1)
-                - None이면 (M == num_modalities)라고 가정하고 0..M-1을 사용
+        mask:   (B,M,D) where True replaces that dim with mask_embed
+        mod_ids: (B,M) modality id of each token (0..num_modalities-1)
+                - If None, assumes (M == num_modalities) and uses 0..M-1
         """
         B, M, D = tokens.shape
         if mod_ids is None:
@@ -71,7 +71,7 @@ class LatentMAE(nn.Module):
 
         x = tokens + self.mod_embed(mod_ids)
 
-        # dim-wise masking: masked dim만 mask_embed 값으로 치환
+        # dim-wise masking: replace only masked dims with the mask_embed value
         x = torch.where(mask, self.mask_embed.expand(B, M, D), x)
 
         h = self.encoder(x)

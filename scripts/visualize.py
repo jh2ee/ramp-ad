@@ -1,17 +1,17 @@
 # scripts/visualize.py
 # -*- coding: utf-8 -*-
 """
-Checkpoint를 로드하여 t-SNE + UMAP 시각화 및 representation quality 메트릭 출력.
+Load a checkpoint, produce t-SNE + UMAP visualizations, and print representation quality metrics.
 
-시각화:
-  - Row 1: t-SNE (각 hook layer)
-  - Row 2: UMAP   (각 hook layer)
-  - 색상 = class (AD: red, CN: blue)
-  - 마커 = modality (T1: o, PET: ^)
-  - 회색 선 = 같은 subject T1-PET 쌍
-  - 클래스별 confidence ellipse (2-sigma)
+Visualization:
+  - Row 1: t-SNE (per hook layer)
+  - Row 2: UMAP   (per hook layer)
+  - Color  = class (AD: red, CN: blue)
+  - Marker = modality (T1: o, PET: ^)
+  - Gray line = same-subject T1-PET pair
+  - Per-class confidence ellipse (2-sigma)
 
-메트릭 (콘솔 + CSV):
+Metrics (console + CSV):
   - Silhouette score
   - Intra-class cosine similarity
   - Inter-class cosine similarity
@@ -85,9 +85,9 @@ def parse_args():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--ckpt", type=str, required=True, help="Stage2 checkpoint (.pt)")
-    p.add_argument("--csv", type=str, required=True, help="평가할 CSV (val/test)")
+    p.add_argument("--csv", type=str, required=True, help="CSV to evaluate (val/test)")
     p.add_argument("--out-dir", type=str, default=None,
-                   help="저장 디렉토리. 미지정 시 ckpt 디렉토리")
+                   help="Output directory. Defaults to the ckpt directory")
     p.add_argument("--n-samples", type=int, default=500)
     p.add_argument("--perplexity", type=float, default=30, help="t-SNE perplexity")
     p.add_argument("--max-iter", type=int, default=1000, help="t-SNE max iterations")
@@ -100,13 +100,13 @@ def parse_args():
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--dpi", type=int, default=150)
 
-    # override / fallback fields (ckpt에 args가 없을 때 필수)
+    # override / fallback fields (required when ckpt has no args)
     p.add_argument("--snp-pt-path", type=str, default=None)
     p.add_argument("--snp-dnabert-dir", type=str, default=None)
     p.add_argument("--snp-dnabert-config", type=str, default=None)
     p.add_argument("--snp-from-tf", action="store_true", default=None)
 
-    # 모델 구조 override (ckpt에 args 없을 때 사용)
+    # model architecture override (used when ckpt has no args)
     p.add_argument("--t1-encoder", type=str, default=None,
                    choices=["vit3d", "distanceloss3d", "biomedclip2d", "dinov2_2d"])
     p.add_argument("--pet-encoder", type=str, default=None,
@@ -123,12 +123,12 @@ def parse_args():
     p.add_argument("--lora-dropout", type=float, default=None)
     p.add_argument("--lora-target", type=str, default=None, choices=["hook", "all"])
     p.add_argument("--no-recon", action="store_true", default=False,
-                   help="LatentMAE 없는 checkpoint 로드 시 명시")
+                   help="Set when loading a checkpoint without LatentMAE")
     p.add_argument("--biomedclip-model-name", type=str, default=None)
 
     p.add_argument("--layers", type=int, nargs="+", default=None,
-                   help="시각화할 hook layer subset")
-    p.add_argument("--no-umap", action="store_true", help="UMAP 건너뛰기")
+                   help="Subset of hook layers to visualize")
+    p.add_argument("--no-umap", action="store_true", help="Skip UMAP")
 
     return p.parse_args()
 
@@ -143,12 +143,12 @@ def _resolve_gene_list(snp_gene_list_arg, snp_pt_path):
     obj = torch.load(snp_pt_path, map_location="cpu")
     gene_order = obj.get("gene_order", [])
     if not gene_order:
-        raise ValueError("pt 파일에 gene_order가 없습니다.")
+        raise ValueError("pt file has no gene_order.")
     return [str(g) for g in gene_order]
 
 
 def _infer_config_from_state_dict(sd: dict) -> dict:
-    """Checkpoint에 args가 없을 때 state_dict에서 모델 설정을 추론."""
+    """Infer model config from state_dict when the checkpoint has no args."""
     cfg = {}
 
     # embed_dim / proj_dim
@@ -157,13 +157,13 @@ def _infer_config_from_state_dict(sd: dict) -> dict:
     if "proj.t1.fc2.weight" in sd:
         cfg["proj_dim"] = sd["proj.t1.fc2.weight"].shape[0]
 
-    # no_recon: latent_mae 키 없으면 True
+    # no_recon: True when no latent_mae key is present
     cfg["no_recon"] = not any("latent_mae" in k for k in sd)
 
-    # snp_contrastive: proj.snp 키 존재 여부
+    # snp_contrastive: whether a proj.snp key exists
     cfg["snp_contrastive"] = any(k.startswith("proj.snp") for k in sd)
 
-    # LoRA 존재 여부
+    # LoRA presence
     # LoRA: LoRALinear uses .base.weight + .A.weight + .B.weight pattern
     # Detect per encoder
     t1_lora = any(".A.weight" in k for k in sd if k.startswith("t1_encoder."))
@@ -180,7 +180,7 @@ def _infer_config_from_state_dict(sd: dict) -> dict:
         freeze.append("snp")
     cfg["freeze_encoder"] = freeze
 
-    # encoder type: BioMedCLIP2D는 split q/k/v (attn.q.weight), ViT3D는 qkv.weight
+    # encoder type: BioMedCLIP2D uses split q/k/v (attn.q.weight), ViT3D uses qkv.weight
     has_split_qkv = any("t1_encoder.vit.blocks.0.attn.q.weight" in k for k in sd)
     has_fused_qkv = any("t1_encoder.vit.blocks.0.attn.qkv.weight" in k for k in sd)
     if has_split_qkv:
@@ -199,13 +199,13 @@ def build_model_from_ckpt(ckpt_path, device, override_args=None):
     ckpt = torch.load(ckpt_path, map_location="cpu")
     sa = ckpt.get("args", None)
 
-    # args가 없으면 state_dict에서 추론 + CLI override
+    # if args missing, infer from state_dict + CLI override
     if sa is None:
         print("[ckpt] 'args' not found — inferring config from state_dict + CLI args")
         inferred = _infer_config_from_state_dict(ckpt["model"])
         sa = {}
 
-        # CLI 또는 추론값으로 채우기
+        # fill from CLI or inferred values
         oa = override_args
         sa["embed_dim"] = getattr(oa, "embed_dim", None) or inferred.get("embed_dim", 768)
         sa["proj_dim"] = getattr(oa, "proj_dim", None) or inferred.get("proj_dim", 256)
@@ -234,9 +234,9 @@ def build_model_from_ckpt(ckpt_path, device, override_args=None):
             lora_target = getattr(oa, "lora_target", None) or "hook"
             sa["lora_target"] = lora_target
         else:
-            sa["lora_r"] = 0  # 0이면 LoRA 삽입 건너뜀
+            sa["lora_r"] = 0  # 0 skips LoRA insertion
 
-        # SNP paths: CLI에서 반드시 제공
+        # SNP paths: must be provided via CLI
         sa["snp_pt_path"] = getattr(oa, "snp_pt_path", None)
         sa["snp_dnabert_dir"] = getattr(oa, "snp_dnabert_dir", None)
         sa["snp_dnabert_config"] = getattr(oa, "snp_dnabert_config", None)
@@ -253,13 +253,13 @@ def build_model_from_ckpt(ckpt_path, device, override_args=None):
         sa["mae_depth"] = 4
         sa["mae_heads"] = 8
 
-        # 필수 경로 검증
+        # validate required paths
         required_paths = ["snp_pt_path", "snp_dnabert_dir", "snp_dnabert_config"]
         for k in required_paths:
             if sa.get(k) is None:
-                raise ValueError(f"ckpt에 args가 없어 --{k.replace('_', '-')} CLI 인자가 필요합니다.")
+                raise ValueError(f"ckpt has no args, so the --{k.replace('_', '-')} CLI argument is required.")
     else:
-        # 기존 로직: CLI override
+        # existing logic: CLI override
         if override_args:
             for key in ["snp_pt_path", "snp_dnabert_dir", "snp_dnabert_config", "snp_from_tf"]:
                 val = getattr(override_args, key, None)
@@ -580,7 +580,7 @@ def plot_embedding_on_ax(
     max_lines, title, draw_clusters=True,
 ):
     """Draw scatter + subject lines + cluster ellipses on a single axis."""
-    # Subject pair 연결선
+    # Subject-pair connecting lines
     ptid_to_t1_emb = {ptids[i]: emb[i] for i in range(t1_count)}
     line_pairs = []
     for j in range(t1_count, len(ptids)):
@@ -758,12 +758,12 @@ def main():
     torch.cuda.set_device(args.gpu)
     device = torch.device("cuda", args.gpu)
 
-    # ── 모델 로드 ──
+    # ── Load model ──
     print(f"Loading checkpoint: {args.ckpt}")
     model, info = build_model_from_ckpt(args.ckpt, device, override_args=args)
     print(f"  epoch={info['epoch']}, hook_layers={info['hook_layers']}")
 
-    # ── 데이터 로더 ──
+    # ── Data loader ──
     xform = build_monai_transforms(
         t1_img_size=info["t1_img_size"],
         pet_img_size=info["pet_img_size"],
@@ -789,7 +789,7 @@ def main():
         num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
     )
 
-    # ── Feature 수집 ──
+    # ── Collect features ──
     print(f"Collecting features from {len(ds)} samples (max {args.n_samples})...")
     data = collect_features(
         model, loader, device, args.amp,
@@ -806,14 +806,14 @@ def main():
     print(f"  Collected: {len(data['labels'])} samples (AD={n_ad}, CN={n_cn}), "
           f"valid_t1={data['valid_t1'].sum()}, valid_pet={data['valid_pet'].sum()}")
 
-    # ── Layer 선택 ──
+    # ── Layer selection ──
     vis_layers = args.layers if args.layers else info["hook_layers"]
     vis_layers = [L for L in vis_layers if L in info["hook_layers"]]
     if not vis_layers:
         print("No valid layers to visualize.")
         return
 
-    # ── 출력 디렉토리 ──
+    # ── Output directory ──
     if args.out_dir:
         out_dir = args.out_dir
     else:

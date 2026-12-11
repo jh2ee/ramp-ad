@@ -77,13 +77,13 @@ def info_nce_loss(z_a: torch.Tensor, z_b: torch.Tensor, temperature: float = 0.0
 def masked_info_nce_loss(z_a: torch.Tensor, z_b: torch.Tensor, valid: torch.Tensor, temperature: float = 0.07):
     """
     valid: (B,) bool
-      - True인 샘플만 loss에 포함
-      - real missing이 있는 pair는 제외하기 위해 사용
+      - include only True samples in the loss
+      - used to exclude pairs that have a real missing modality
     """
     idx = torch.where(valid)[0]
     if idx.numel() < 2:
-        # 샘플이 너무 적으면 loss를 0으로(학습 불안정 방지)
-        # grad_fn 유지: detached 0을 반환하면 --no-recon 시 backward 불가
+        # if there are too few samples, set loss to 0 (prevents training instability)
+        # keep grad_fn: returning a detached 0 breaks backward under --no-recon
         return (z_a.sum() + z_b.sum()) * 0.0
 
     za = z_a[idx]
@@ -98,19 +98,19 @@ def asymmetric_info_nce_loss(
     temperature: float = 0.07,
 ):
     """
-    Positive: valid_a & valid_b (동일 subject 쌍)
-    Negative pool: valid_a 전체 / valid_b 전체 (partial-modal 포함)
+    Positive: valid_a & valid_b (same-subject pairs)
+    Negative pool: all of valid_a / all of valid_b (including partial-modal)
 
-    T1→PET 방향: z_a_pos @ z_b_all  shape (N_pos, N_b)
-    PET→T1 방향: z_b_pos @ z_a_all  shape (N_pos, N_a)
+    T1->PET direction: z_a_pos @ z_b_all  shape (N_pos, N_b)
+    PET->T1 direction: z_b_pos @ z_a_all  shape (N_pos, N_a)
 
-    warmup 중 배치가 full-modal만 남아있을 때는 일반 symmetric InfoNCE와 동일하게 동작.
-    post-warmup에서 partial-modal 샘플이 추가 negative로 활용되어 N이 커짐.
+    During warmup, when the batch only has full-modal samples, this behaves the same as plain symmetric InfoNCE.
+    Post-warmup, partial-modal samples serve as extra negatives, increasing N.
     """
     valid_pos = valid_a & valid_b
     pos_idx = torch.where(valid_pos)[0]
     if pos_idx.numel() < 1:
-        # grad_fn 유지: detached 0을 반환하면 --no-recon 시 backward 불가
+        # keep grad_fn: returning a detached 0 breaks backward under --no-recon
         return (z_a.sum() + z_b.sum()) * 0.0
 
     a_idx = torch.where(valid_a)[0]   # all available A (sorted)
@@ -121,7 +121,7 @@ def asymmetric_info_nce_loss(
     z_a_all = z_a[a_idx]     # (N_a, D)
     z_b_all = z_b[b_idx]     # (N_b, D)
 
-    # pos_idx ⊆ a_idx, b_idx 가 보장되므로 searchsorted가 정확한 위치를 반환
+    # since pos_idx is guaranteed to be a subset of a_idx and b_idx, searchsorted returns the exact position
     labels_a2b = torch.searchsorted(b_idx.contiguous(), pos_idx.contiguous())  # (N_pos,)
     labels_b2a = torch.searchsorted(a_idx.contiguous(), pos_idx.contiguous())  # (N_pos,)
 
@@ -145,9 +145,9 @@ def orthogonality_loss(common: torch.Tensor, specific: torch.Tensor,
     Args:
         common:   (B, Dc)
         specific: (B, Ds)
-                  Dc == Ds 가 아니어도 됨 — 내부에서 max(Dc, Ds)로 zero-pad 후 내적.
-                  (이렇게 하면 두 subspace가 다른 차원이어도 각 성분별 상관을 억제.)
-        valid:    (B,) bool — True인 sample만 loss에 포함
+                  Dc == Ds is not required -- internally zero-pads to max(Dc, Ds) before the dot product.
+                  (this suppresses per-component correlation even when the two subspaces have different dims.)
+        valid:    (B,) bool -- include only True samples in the loss
     """
     if valid is not None:
         idx = torch.where(valid)[0]
@@ -172,12 +172,12 @@ def orthogonality_loss(common: torch.Tensor, specific: torch.Tensor,
 def mse_recon_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor):
     """
     pred/target: (B,3,D)
-    mask:        (B,3,D) True인 위치만 loss 포함
+    mask:        (B,3,D) include only True positions in the loss
     """
     diff = (pred - target) ** 2  # (B,3,D)
     diff = diff.mean(dim=-1)     # (B,3)
-    # (B,3,D) -> (B,3)로 줄였으니 mask도 (B,3)로 맞춰 사용
-    mask_token = mask.any(dim=-1)  # 토큰 내 하나라도 masked이면 포함(단순화)
+    # reduced (B,3,D) -> (B,3), so collapse mask to (B,3) as well
+    mask_token = mask.any(dim=-1)  # include a token if any element within it is masked (simplification)
     diff = diff * mask_token.float()
     denom = mask_token.float().sum().clamp(min=1.0)
     return diff.sum() / denom

@@ -10,8 +10,8 @@ from ramp.utils.io import save_ckpt
 
 class BaseTrainer:
     """
-    모든 stage trainer가 공통으로 쓰는 기본 학습 루프(초안).
-    - 필요 시 DDP/Accelerate로 확장 가능
+    Base training loop (draft) shared by all stage trainers.
+    - can be extended with DDP/Accelerate if needed
     """
     def __init__(self, logger, device: torch.device, amp: bool = True, grad_clip_norm: float = 1.0):
         self.logger = logger
@@ -30,4 +30,4 @@ class BaseTrainer:
         if extra is not None:
             obj.update(extra)
         save_ckpt(path, obj)
-        self.logger.info(f"체크포인트 저장: {path}")
+        self.logger.info(f"Checkpoint saved: {path}")
