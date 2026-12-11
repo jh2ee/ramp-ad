@@ -512,17 +512,19 @@ def parse_args():
                    help="LatentMAE decoder depth (Stage2와 동일하게). 미지정 시 --mae-depth")
     g.add_argument("--mae-heads", type=int, default=8,
                    help="LatentMAE attention heads (Stage2와 동일하게)")
-    g.add_argument("--mae-type", type=str, default="latent", choices=["latent", "crossmodal"],
-                   help="latent: LatentMAE. crossmodal: CrossModalPatchMAE (Stage2와 동일하게)")
+    g.add_argument("--mae-type", type=str, default="crossmodal", choices=["latent", "crossmodal"],
+                   help="crossmodal(ours): CrossModalPatchMAE. latent: LatentMAE. Stage2와 동일하게.")
     g.add_argument("--mae-dec-heads", type=int, default=None,
                    help="CrossModalPatchMAE decoder heads (미지정 시 mae-heads)")
     g.add_argument("--mae-dec-mlp-ratio", type=float, default=None,
                    help="CrossModalPatchMAE decoder FFN ratio")
     g.add_argument("--shared-decoder", action="store_true",
                    help="CrossModalPatchMAE: T1/PET 동일 decoder (Stage2와 동일하게)")
-    g.add_argument("--mae-dec-pos-embed", action="store_true",
-                   help="CrossModalPatchMAE: decoder 입력 전 sin/cos positional embedding 재주입. "
-                        "Stage2와 동일한 값으로 설정 필수 (checkpoint 로딩 호환).")
+    g.add_argument("--mae-dec-pos-embed", dest="mae_dec_pos_embed", action="store_true",
+                   help="CrossModalPatchMAE decoder sin/cos positional embedding 재주입 (ours, 기본 ON). Stage2와 동일하게.")
+    g.add_argument("--no-mae-dec-pos-embed", dest="mae_dec_pos_embed", action="store_false",
+                   help="decoder positional embedding 재주입 비활성화 (Stage2와 동일 값 필수)")
+    g.set_defaults(mae_dec_pos_embed=True)
     # ── Decoder design ablation (A/B/C) — Stage2와 동일하게 설정 필수 ──
     g.add_argument("--decoder-context", type=str, default="own", choices=["own", "full"],
                    help="own(A) / full(B/C). Stage2와 동일 값 필수.")
@@ -561,8 +563,6 @@ def parse_args():
     g.add_argument("--snp-lstm-dropout",     type=float, default=0.5)
     g.add_argument("--snp-max-gene-len",     type=int, default=128)
     g.add_argument("--snp-gene-chunk",       type=int, default=32)
-    g.add_argument("--snp-contrastive",      action="store_true",
-                   help="Stage2에서 --snp-contrastive를 사용한 경우 동일하게 지정")
 
     # LoRA 구조 재현 (Stage2 설정과 동일하게)
     g.add_argument("--lora-r",       type=int,   default=32)
@@ -578,12 +578,12 @@ def parse_args():
     # [3] Classifier
     # ================================================================
     g = p.add_argument_group("Classifier")
-    g.add_argument("--classifier-mode", type=str, default="mae_encoder",
+    g.add_argument("--classifier-mode", type=str, default="cls_mean",
                    choices=["mae_encoder", "cls_mean", "transformer"],
                    help="mae_encoder: patch 토큰 → MAE encoder → mean pool → MLP  |  "
                         "cls_mean: modality encoder CLS → pooling → MLP  |  "
                         "transformer: CLS tokens → 소형 Transformer → masked mean pool → Linear")
-    g.add_argument("--cls-pool", type=str, default="mean",
+    g.add_argument("--cls-pool", type=str, default="learnable",
                    choices=["mean", "learnable"],
                    help="cls_mean 모드 전용. mean: 단순 평균  |  learnable: modality별 학습 가중치")
     g.add_argument("--mlp-hidden-dim", type=int, nargs="+", default=[256],
@@ -606,7 +606,7 @@ def parse_args():
     # [4] Backbone Freeze / Unfreeze
     # ================================================================
     g = p.add_argument_group("Freeze/Unfreeze")
-    g.add_argument("--unfreeze", type=str, nargs="*", default=[],
+    g.add_argument("--unfreeze", type=str, nargs="*", default=["enc_lora"],
                    choices=["lora", "mae", "enc_lora", "full"],
                    help=(
                        "학습할 backbone 파라미터 (복수 지정 가능). "
@@ -837,7 +837,7 @@ def build_stage2_model(args, num_genes, device):
         latent_mae=latent_mae,
         cross_modal_mae=cross_modal_mae,
         embed_dim=args.embed_dim,
-        snp_contrastive=args.snp_contrastive if not args.no_snp else False,
+        snp_contrastive=False,  # paper config: SNP not used in contrastive learning
     )
 
     # --- Checkpoint 로드 ---

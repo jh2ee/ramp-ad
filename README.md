@@ -86,17 +86,15 @@ CUDA_VISIBLE_DEVICES=0 python scripts/pretrain.py \
   --t1-encoder biomedclip2d --t1-ckpt /path/to/t1_pretrained.pth --t1-img-size 128 128 128 \
   --pet-encoder biomedclip2d --pet-ckpt /path/to/pet_pretrained.pth --pet-img-size 128 128 128 \
   --freeze-encoder snp \
-  --hook-layers 6 9 12 --contrastive-weights 1.0 2.0 4.0 \
-  --mae-type crossmodal --recon-branch patch --recon-weight 1.0 --detach-recon-target \
+  --hook-layers 6 9 12 \
   --lora-target hook --lora-r 32 --lora-alpha 64 \
-  --mask-start 0.50 --mask-mid 0.75 --mask-end 0.90 \
   --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
   --epochs 300 --lr 3e-4 --batch-size 20 \
   --grad-ckp --patience 100 \
   --out-dir result/stage2/experiment_name
 ```
 
-To add the label-aware SupCon term on the last hook layer, pass `--supcon-mode add --supcon-weight 1.0 --supcon-temperature 0.15`. Validation is monitored with a linear probe (LogisticRegression).
+The **method defaults are the paper "ours" config**: `--mae-type crossmodal`, `--recon-branch patch` (latent prediction), `--detach-recon-target` ON, `--mae-dec-pos-embed` ON, `--contrastive-weights 1.0 2.0 4.0`, `--temperature 0.15`, `--loss-weighting kendall`. Pass the corresponding ablation flags to change them. Validation is monitored with a linear probe (LogisticRegression).
 
 ### Pretraining options
 
@@ -104,34 +102,34 @@ To add the label-aware SupCon term on the last hook layer, pass `--supcon-mode a
 
 | Option | Description |
 |--------|-------------|
-| `cls` | Reconstruct only the 3 CLS tokens (dimension-wise masking). Light and fast |
-| `patch` | Predict the full patch + SNP latent sequence (token-wise masking). Richer representations |
+| `patch` | **(default, ours)** Predict the full patch latent sequence (token-wise masking) — latent-space prediction |
+| `raw` | Per-slice **raw pixel** patches (image-space prediction; 2D encoders only). *Latent-vs-image ablation* |
+| `cls` | Reconstruct only the 3 CLS tokens (dimension-wise masking) |
 | `slice` | Per-slice patch tokens (2D encoders) |
-| `raw` | Per-slice **raw pixel** patches (image-space prediction; 2D encoders only) |
-| `--no-recon` | Disable prediction → contrastive-only |
+| `--no-recon` | Disable prediction → contrastive-only (*learning-objective ablation*) |
 
 #### MAE variant & decoder design
 
 | Option | Description |
 |--------|-------------|
-| `--mae-type latent` | LatentMAE (shared encoder + shared decoder) |
-| `--mae-type crossmodal` | `CrossModalPatchMAE`: shared encoder + split decoder (the thesis framework) |
+| `--mae-type crossmodal` | **(default, ours)** `CrossModalPatchMAE`: shared encoder + split decoder |
+| `--mae-type latent` | LatentMAE (shared encoder + shared decoder). *Ablation* |
+| `--detach-recon-target` / `--no-detach-recon-target` | Stop-gradient on the prediction target. **ON by default (ours)**; disable for the *Detach vs. Non-Detach* ablation |
+| `--mae-dec-pos-embed` / `--no-mae-dec-pos-embed` | sin/cos positional embeddings before the decoder (vanilla MAE, He et al. 2022). **ON by default (ours)** |
 | `--shared-decoder` | Share the T1/PET decoder (ablation) |
 | `--mae-dec-heads`, `--mae-dec-mlp-ratio` | Crossmodal decoder heads / FFN ratio |
-| `--mae-dec-pos-embed` | Re-inject sin/cos positional embeddings before the decoder (vanilla MAE, He et al. 2022) |
-| `--detach-recon-target` | Stop-gradient on the prediction target (prevents representation collapse). The **Detach vs. Non-Detach** switch |
 
 Decoder-design ablation (crossmodal, MultiMAE / CAV-MAE style): `--decoder-context {own,full}`, `--decoder-arch {split,joint}`, `--dec-mod-embed`.
 
-#### Contrastive / SupCon / inter-modal
+#### Contrastive & loss weighting
+
+Contrastive alignment is **MRI–PET only** (the paper config; SNP is used as genetic context for prediction, not as a contrastive pair).
 
 | Option | Description |
 |--------|-------------|
-| (default) | MRI–PET contrastive only |
-| `--snp-contrastive` | Add T1–SNP and PET–SNP pairs |
-| `--supcon-mode {add,replace}` `--supcon-weight` `--supcon-temperature` | Label-aware SupCon on the last hook layer |
-| `--inter-modal-cl-weight` `--inter-modal-cl-temperature` | Consistency CL treating same modality as positives (`0` = off) |
-| `--loss-weighting {fixed,kendall,softplus}` | How contrastive and prediction losses are combined |
+| `--contrastive-weights` | Per-hook-layer InfoNCE weights (default `1.0 2.0 4.0`) |
+| `--temperature` | InfoNCE temperature (default `0.15`) |
+| `--loss-weighting {kendall,fixed,softplus}` | How contrastive and prediction losses are combined (default `kendall`) |
 
 #### Modality & masking
 
@@ -177,10 +175,12 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune.py \
   --t1-encoder biomedclip2d --pet-encoder biomedclip2d \
   --t1-img-size 128 128 128 --pet-img-size 128 128 128 \
   --hook-layers 6 9 12 --lora-r 32 --lora-alpha 64 --freeze-encoder snp \
-  --classifier-mode mae_encoder --mlp-hidden-dim 256 --unfreeze lora \
+  --mlp-hidden-dim 256 \
   --epochs 100 --lr 1e-3 --patience 20 \
   --out-dir result/adnc/experiment/fold0
 ```
+
+Fusion/adaptation defaults are the paper "ours" config: `--classifier-mode cls_mean`, `--cls-pool learnable`, `--unfreeze enc_lora`, `--mae-type crossmodal`, `--mae-dec-pos-embed` ON. These must stay consistent with the pretraining checkpoint.
 
 > **Reproduce the Stage 1 architecture exactly**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r/alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-type`, `--mae-enc-depth/--mae-dec-depth`, `--shared-decoder`, `--no-snp`, etc. must match the pretraining run for the checkpoint to load.
 
@@ -188,9 +188,9 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune.py \
 
 | Group | Option | Notes |
 |-------|--------|-------|
-| Classifier | `--classifier-mode {mae_encoder,cls_mean,transformer}` | `mae_encoder` (default) fuses patch tokens via the MAE encoder; `cls_mean` pools modality CLS; `transformer` masks out missing modalities |
+| Classifier | `--classifier-mode {cls_mean,mae_encoder,transformer}` | `cls_mean` (default, ours) pools modality CLS (use `--cls-pool learnable`); `mae_encoder` fuses patch tokens via the MAE encoder; `transformer` masks out missing modalities |
 | Head | `--mlp-hidden-dim 0 / 256 / "512 256"` | `0` = linear probe; otherwise an MLP |
-| Unfreeze | `--unfreeze {lora,mae,enc_lora,full}` (combinable) | `lora` recommended; unset = classifier only |
+| Unfreeze | `--unfreeze {lora,mae,enc_lora,full}` (combinable) | default `enc_lora` (ours); unset = classifier only |
 | Transfer | `--init-ckpt <stage3_ckpt>` | Warm-start the whole backbone+classifier from a Stage 2 checkpoint. **Used to initialize pMCI/sMCI from the AD/CN model** |
 | Misc | `--grad-accum`, `--threshold-sweep`, `--test-only` | gradient accumulation / val-based threshold search / eval-only |
 

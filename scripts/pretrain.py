@@ -1,34 +1,30 @@
 # scripts/pretrain.py
 # -*- coding: utf-8 -*-
 """
-Stage 2 Supervised Contrastive Multimodal Training
-====================================================
+RAMP — Multimodal Self-Supervised Pretraining (label-free)
+==========================================================
 
-SSL(contrastive + reconstruction) + Supervised Contrastive Learning.
-마지막 hook layer에서 disease label 기반 supervised contrastive loss를 사용하여
-동일 질환 클래스의 cross-modal representation을 가깝게 학습한다.
+MRI–PET contrastive alignment + masked latent prediction.
+모든 hook layer에서 asymmetric InfoNCE(subject-level alignment)로 cross-modal
+표현을 정렬하고, CrossModalPatchMAE로 masked latent를 예측한다. 진단 label은
+사전학습에 쓰이지 않는다 (val은 linear probe로 모니터링).
 
-모든 hook layer: asymmetric InfoNCE (subject-level alignment)
-마지막 hook layer: + SupCon (label-level clustering) 추가
-
-Total Loss = contrastive_total + supcon_weight * supcon_loss + recon_weight * recon_loss
+Total Loss = contrastive_total + recon_weight * recon_loss
   contrastive_total = Σ contrastive_weights[i] * InfoNCE[i]   (전체 hook layers)
-  supcon_loss = SupCon(last_hook_layer)                        (마지막 layer만)
 
-Loss weighting 전략 (--loss-weighting):
-  fixed   : contrastive_total + recon_weight * r_loss
-  kendall : Kendall uncertainty weighting (2 tasks: contrastive_total, recon)
-  softplus: Softplus weighting (2 tasks)
+Loss weighting (--loss-weighting):
+  kendall (기본) : Kendall uncertainty weighting (2 tasks: contrastive, recon)
+  fixed          : contrastive_total + recon_weight * r_loss
+  softplus       : Softplus weighting (2 tasks)
 
-Validation: Linear probe (LogisticRegression)로 representation 품질 모니터링.
-  → Early stopping 기준으로 사용.
+Validation: Linear probe (LogisticRegression)로 representation 품질 모니터링 → early stopping.
 
 Usage:
   python pretrain.py \\
     --csv train.csv --val-csv val.csv \\
     --snp-pt-path snp.pt --snp-lstm-ckpt lstm.pt \\
     --snp-dnabert-dir dnabert/ --snp-dnabert-config dnabert_config/ \\
-    --hook-layers 6 9 12 --contrastive-weights 0.3 0.5 1.0 \\
+    --hook-layers 6 9 12 --contrastive-weights 1.0 2.0 4.0 \\
     ...
 """
 
@@ -71,93 +67,7 @@ from ramp.utils.lora import (
     freeze_all_params,
 )
 from ramp.train.stage2_trainer import Stage2Trainer, dimwise_recon_loss
-from ramp.utils.losses import asymmetric_info_nce_loss, modality_identity_supcon_loss
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Supervised Contrastive Loss (Khosla et al. 2020)
-# ═══════════════════════════════════════════════════════════════════
-
-def supervised_contrastive_loss(
-    z_a: torch.Tensor,
-    z_b: torch.Tensor,
-    valid_a: torch.Tensor,
-    valid_b: torch.Tensor,
-    labels: torch.Tensor,
-    temperature: float = 0.07,
-    z_c: torch.Tensor = None,
-    valid_c: torch.Tensor = None,
-) -> torch.Tensor:
-    """
-    Cross-modal Supervised Contrastive Loss.
-
-    모든 valid modality feature를 모아 하나의 SupCon batch로 구성.
-    Positive: 동일 disease label을 가진 다른 샘플 (cross-modal 포함)
-    Negative: 다른 disease label을 가진 샘플
-
-    Args:
-        z_a, z_b: (B, D) projected features for modality A, B
-        valid_a, valid_b: (B,) bool — True if modality present
-        labels: (B,) integer labels
-        temperature: scaling factor
-        z_c, valid_c: optional third modality (SNP)
-
-    Returns:
-        scalar loss (gradient-friendly 0.0 if insufficient samples)
-    """
-    feats_list = []
-    labels_list = []
-
-    if valid_a.any():
-        feats_list.append(z_a[valid_a])
-        labels_list.append(labels[valid_a])
-    if valid_b.any():
-        feats_list.append(z_b[valid_b])
-        labels_list.append(labels[valid_b])
-    if z_c is not None and valid_c is not None and valid_c.any():
-        feats_list.append(z_c[valid_c])
-        labels_list.append(labels[valid_c])
-
-    if not feats_list:
-        return (z_a.sum() + z_b.sum()) * 0.0
-
-    features = torch.cat(feats_list, dim=0)   # (N, D)
-    all_labels = torch.cat(labels_list, dim=0)  # (N,)
-    N = features.size(0)
-
-    if N < 2:
-        return features.sum() * 0.0
-
-    # L2 normalize
-    features = F.normalize(features, dim=-1)
-
-    # Cosine similarity matrix
-    sim = (features @ features.t()) / temperature  # (N, N)
-
-    # Positive mask: same label, excluding self
-    label_eq = (all_labels.unsqueeze(0) == all_labels.unsqueeze(1)).float()  # (N, N)
-    self_mask = torch.eye(N, device=features.device)
-    positives = label_eq * (1.0 - self_mask)
-
-    # Numerical stability
-    logits_max, _ = sim.max(dim=1, keepdim=True)
-    logits = sim - logits_max.detach()
-
-    # Denominator: all except self
-    exp_logits = torch.exp(logits) * (1.0 - self_mask)
-    log_prob = logits - torch.log(exp_logits.sum(dim=1, keepdim=True) + 1e-8)
-
-    # Mean of log-likelihood over positive pairs
-    n_pos = positives.sum(dim=1)  # (N,)
-    has_pos = (n_pos > 0)
-
-    if not has_pos.any():
-        return features.sum() * 0.0
-
-    mean_log_prob = (positives * log_prob).sum(dim=1) / n_pos.clamp(min=1)
-    loss = -mean_log_prob[has_pos].mean()
-
-    return loss
+from ramp.utils.losses import asymmetric_info_nce_loss
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -371,8 +281,6 @@ def parse_args():
     g.add_argument("--snp-gene-list", type=str, default="",
                    help="임베딩할 gene 이름 목록(콤마 구분). 비우면 pt의 gene_order 전체 사용")
 
-    g.add_argument("--img-size", type=int, nargs=3, default=None,
-                   help="[deprecated] T1/PET 공통 img size. fallback용")
     g.add_argument("--t1-img-size", type=int, nargs=3, default=None)
     g.add_argument("--pet-img-size", type=int, nargs=3, default=None)
     g.add_argument("--batch-size", type=int, default=2)
@@ -403,9 +311,7 @@ def parse_args():
     # ================================================================
     g = p.add_argument_group("Model / SSL")
     g.add_argument("--hook-layers", type=int, nargs="+", default=[6, 9, 12])
-    g.add_argument("--temperature", type=float, default=0.07)
-    g.add_argument("--supcon-temperature", type=float, default=None,
-                   help="SupCon 전용 temperature. 미지정 시 --temperature 사용")
+    g.add_argument("--temperature", type=float, default=0.15)
     g.add_argument("--proj-dim", type=int, default=256)
     g.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (ViT hidden size)")
@@ -416,19 +322,20 @@ def parse_args():
     g.add_argument("--mae-dec-depth", type=int, default=None,
                    help="LatentMAE decoder depth. 미지정 시 --mae-depth 사용")
     g.add_argument("--mae-heads", type=int, default=8, help="LatentMAE attention heads")
-    g.add_argument("--mae-type", type=str, default="latent", choices=["latent", "crossmodal"],
-                   help="latent: LatentMAE (shared enc+dec). "
-                        "crossmodal: CrossModalPatchMAE (shared enc + split dec + warmup masking).")
+    g.add_argument("--mae-type", type=str, default="crossmodal", choices=["latent", "crossmodal"],
+                   help="crossmodal (ours): CrossModalPatchMAE (shared enc + split dec). "
+                        "latent: LatentMAE (shared enc+dec, ablation).")
     g.add_argument("--mae-dec-heads", type=int, default=None,
                    help="CrossModalPatchMAE decoder heads (미지정 시 mae-heads)")
     g.add_argument("--mae-dec-mlp-ratio", type=float, default=None,
                    help="CrossModalPatchMAE decoder FFN ratio")
     g.add_argument("--shared-decoder", action="store_true",
                    help="CrossModalPatchMAE: T1/PET 동일 decoder (ablation)")
-    g.add_argument("--mae-dec-pos-embed", action="store_true",
-                   help="CrossModalPatchMAE: decoder 입력 전 sin/cos positional embedding 재주입. "
-                        "기본 False(기존 0504 동작 유지). True로 켜면 vanilla MAE(He et al. 2022) 방식으로 "
-                        "masked 위치에 명시적 위치 신호 제공.")
+    g.add_argument("--mae-dec-pos-embed", dest="mae_dec_pos_embed", action="store_true",
+                   help="CrossModalPatchMAE decoder에 sin/cos positional embedding 재주입 (ours, 기본 ON).")
+    g.add_argument("--no-mae-dec-pos-embed", dest="mae_dec_pos_embed", action="store_false",
+                   help="decoder positional embedding 재주입 비활성화 (ablation)")
+    g.set_defaults(mae_dec_pos_embed=True)
     # ── Decoder design ablation (A/B/C) ──
     g.add_argument("--decoder-context", type=str, default="own", choices=["own", "full"],
                    help="own=각 decoder가 자기 modality subsequence만 (A). "
@@ -438,8 +345,7 @@ def parse_args():
     g.add_argument("--dec-mod-embed", action="store_true",
                    help="decoder 입력에 modality embedding 재주입 (B/C 권장).")
 
-    # latent-MAE / masking
-    g.add_argument("--latent-mask-ratio", type=float, default=0.3)
+    # masking
     g.add_argument("--synth-missing-prob", type=float, default=0.3)
     g.add_argument("--synth-missing-warmup-epochs", type=int, default=None)
 
@@ -451,27 +357,15 @@ def parse_args():
                    help="LoRA 삽입 범위: 'hook'=hook-layers만, 'all'=전체 블록")
     g.add_argument("--freeze-encoder", type=str, nargs="+", default=[],
                    choices=["t1", "pet", "snp"])
-    g.add_argument("--snp-contrastive", action="store_true")
-
-    g.add_argument("--contrastive-weights", type=float, nargs="+", default=[0.01, 0.05, 0.1])
-    g.add_argument("--inter-modal-cl-weight", type=float, default=0.0,
-                   help="Inter-modal consistency CL (same modality → positive). "
-                        "SupCon with modality identity as label. Applied per hook layer. "
-                        "0 = disabled (default).")
-    g.add_argument("--inter-modal-cl-temperature", type=float, default=0.07,
-                   help="Temperature for inter-modal consistency CL (default: 0.07).")
-    g.add_argument("--supcon-weight", type=float, default=1.0,
-                   help="SupCon loss 가중치. 마지막 hook layer에서 적용")
-    g.add_argument("--supcon-mode", type=str, default="add", choices=["add", "replace"],
-                   help="add: 마지막 layer InfoNCE + SupCon 동시 적용. "
-                        "replace: 마지막 layer SupCon만 (InfoNCE 제거)")
+    g.add_argument("--contrastive-weights", type=float, nargs="+", default=[1.0, 2.0, 4.0])
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
                    help="LatentMAE를 생성하지 않고 contrastive + SupCon만 사용")
-    g.add_argument("--detach-recon-target", action="store_true",
-                   help="LatentMAE / CrossModalPatchMAE에서 reconstruction target에 stop-gradient 적용. "
-                        "encoder gradient는 decoder input 경로로 유지되며, representation collapse 방지. "
-                        "RawPixelMAE / PatchFeatureMAE는 이미 detach되어 있어 영향 없음. 기본 False(기존 동작).")
+    g.add_argument("--detach-recon-target", dest="detach_recon_target", action="store_true",
+                   help="reconstruction target에 stop-gradient 적용 (ours, 기본 ON). representation collapse 방지.")
+    g.add_argument("--no-detach-recon-target", dest="detach_recon_target", action="store_false",
+                   help="stop-gradient 비활성화 (Non-Detach ablation)")
+    g.set_defaults(detach_recon_target=True)
     g.add_argument("--no-snp", action="store_true",
                    help="SNP modality 완전 제거. 2-modality(T1+PET) 모델로 학습. SNP 관련 인자 불필요.")
 
@@ -481,7 +375,7 @@ def parse_args():
     g.add_argument("--mask-end", type=float, default=0.90)
     g.add_argument("--warmup-epochs", type=int, default=5)
 
-    g.add_argument("--recon-branch", type=str, default="cls", choices=["cls", "patch", "slice", "raw"],
+    g.add_argument("--recon-branch", type=str, default="patch", choices=["cls", "patch", "slice", "raw"],
                    help="cls: CLS dimension-wise 복원. patch: averaged patch token-wise. "
                         "slice: per-slice(B*D) token-wise. raw: per-slice raw pixel 복원.")
 
@@ -524,7 +418,7 @@ def parse_args():
     g.add_argument("--patience", type=int, default=10,
                    help="Early stopping patience (val-csv 미지정 시 비활성)")
     g.add_argument(
-        "--loss-weighting", type=str, default="fixed",
+        "--loss-weighting", type=str, default="kendall",
         choices=["fixed", "kendall", "softplus"],
         help=(
             "loss weight 전략. "
@@ -535,8 +429,6 @@ def parse_args():
     )
     g.add_argument("--softplus-reg", type=float, default=0.01,
                    help="softplus weighter의 inverse regularizer 계수")
-    g.add_argument("--pos-weight", type=float, default=1.0,
-                   help="SupCon label imbalance 보정 (현재 미사용, 향후 확장용)")
 
     # ================================================================
     # [7] Checkpoint / Visualization
@@ -557,9 +449,6 @@ def parse_args():
     args.pet_img_size = tuple(args.pet_img_size) if args.pet_img_size else (128, 128, 128)
     args.t1_patch_size = tuple(args.t1_patch_size)
     args.pet_patch_size = tuple(args.pet_patch_size)
-
-    if args.supcon_temperature is None:
-        args.supcon_temperature = args.temperature
 
     if len(args.contrastive_weights) != len(args.hook_layers):
         raise ValueError(
@@ -638,11 +527,6 @@ def main():
     logger.info(
         f"PET config | img_size={args.pet_img_size}, patch_size={args.pet_patch_size}, "
         f"encoder={args.pet_encoder}"
-    )
-    logger.info(
-        f"SupCon | last hook layer={args.hook_layers[-1]}, "
-        f"temperature={args.supcon_temperature}, "
-        f"supcon_weight={args.supcon_weight}"
     )
 
     # ─────────────────────────────────────────
@@ -884,7 +768,7 @@ def main():
         temperature=args.temperature, latent_mae=latent_mae,
         raw_pixel_mae=raw_pixel_mae,
         cross_modal_mae=cross_modal_mae,
-        snp_contrastive=args.snp_contrastive,
+        snp_contrastive=False,  # paper config: SNP not used in contrastive learning
         detach_recon_target=args.detach_recon_target,
     ).to(device)
 
@@ -944,7 +828,7 @@ def main():
         synth_missing_prob=args.synth_missing_prob,
         synth_missing_warmup_epochs=args.synth_missing_warmup_epochs,
         recon_branch=args.recon_branch,
-        snp_contrastive=args.snp_contrastive,
+        snp_contrastive=False,  # paper config: SNP not used in contrastive learning
         contrastive_weights=args.contrastive_weights,
         recon_weight=args.recon_weight,
         use_recon=use_recon,
@@ -1016,13 +900,7 @@ def main():
     recon_branch = args.recon_branch
     D = args.embed_dim
 
-    # Hook layer 구분
-    last_hook = args.hook_layers[-1]
-    logger.info(
-        f"SupCon mode={args.supcon_mode}  |  "
-        f"InfoNCE layers: {args.hook_layers if args.supcon_mode == 'add' else args.hook_layers[:-1]}  |  "
-        f"SupCon layer: {last_hook} (weight={args.supcon_weight})"
-    )
+    logger.info(f"Contrastive (MRI–PET InfoNCE) layers: {args.hook_layers}")
 
     use_crossmodal_mae = (cross_modal_mae is not None)
 
@@ -1126,73 +1004,21 @@ def main():
                 else:
                     feats, cls_tokens, _, _ = supcon_forward(model, batch)
 
-                # ── Contrastive loss ──
+                # ── Contrastive loss: MRI–PET InfoNCE per hook layer ──
                 c_loss = torch.tensor(0.0, device=device)
-                supcon_loss_val = torch.tensor(0.0, device=device)
-                inter_modal_loss_val = torch.tensor(0.0, device=device)
+                supcon_loss_val = torch.tensor(0.0, device=device)  # kept for logging (always 0)
                 valid_t1 = ~batch["missing_t1"]
                 valid_pet = ~batch["missing_pet"]
-                if args.snp_contrastive:
-                    _valid_snp_batch = ~batch["missing_snp"]
-                labels = batch["label"]
-                n_pairs = 3 if args.snp_contrastive else 1
-                use_inter_modal = (args.inter_modal_cl_weight > 0)
 
                 for layer_idx, L in enumerate(args.hook_layers):
                     w = args.contrastive_weights[layer_idx]
                     z_t1 = feats[f"t1_L{L}"]
                     z_pet = feats[f"pet_L{L}"]
-
-                    # ── InfoNCE (subject-level alignment) ──
-                    # replace 모드에서는 마지막 layer에 InfoNCE 생략
-                    skip_infonce = (L == last_hook and args.supcon_mode == "replace")
-                    if not skip_infonce:
-                        layer_c = asymmetric_info_nce_loss(
-                            z_t1, z_pet, valid_t1, valid_pet,
-                            temperature=args.temperature,
-                        )
-                        if args.snp_contrastive:
-                            valid_snp = ~batch["missing_snp"]
-                            z_snp = feats[f"snp_L{L}"]
-                            layer_c = layer_c + asymmetric_info_nce_loss(
-                                z_t1, z_snp, valid_t1, valid_snp,
-                                temperature=args.temperature,
-                            )
-                            layer_c = layer_c + asymmetric_info_nce_loss(
-                                z_pet, z_snp, valid_pet, valid_snp,
-                                temperature=args.temperature,
-                            )
-                        c_loss = c_loss + w * (layer_c / n_pairs)
-
-                    # ── Inter-modal consistency CL (same modality → positive) ──
-                    if use_inter_modal:
-                        mod_feats = {"t1": (z_t1, valid_t1), "pet": (z_pet, valid_pet)}
-                        if args.snp_contrastive:
-                            mod_feats["snp"] = (feats[f"snp_L{L}"], _valid_snp_batch)
-                        layer_inter = modality_identity_supcon_loss(
-                            mod_feats,
-                            temperature=args.inter_modal_cl_temperature,
-                        )
-                        inter_modal_loss_val = inter_modal_loss_val + args.inter_modal_cl_weight * layer_inter
-                        c_loss = c_loss + args.inter_modal_cl_weight * layer_inter
-
-                    # ── SupCon: 마지막 hook layer (label-level clustering) ──
-                    if L == last_hook:
-                        if args.snp_contrastive:
-                            valid_snp = ~batch["missing_snp"]
-                            z_snp = feats[f"snp_L{L}"]
-                            layer_supcon = supervised_contrastive_loss(
-                                z_t1, z_pet, valid_t1, valid_pet, labels,
-                                temperature=args.supcon_temperature,
-                                z_c=z_snp, valid_c=valid_snp,
-                            )
-                        else:
-                            layer_supcon = supervised_contrastive_loss(
-                                z_t1, z_pet, valid_t1, valid_pet, labels,
-                                temperature=args.supcon_temperature,
-                            )
-                        supcon_loss_val = args.supcon_weight * layer_supcon
-                        c_loss = c_loss + supcon_loss_val
+                    layer_c = asymmetric_info_nce_loss(
+                        z_t1, z_pet, valid_t1, valid_pet,
+                        temperature=args.temperature,
+                    )
+                    c_loss = c_loss + w * layer_c
 
                 # ── Reconstruction loss ──
                 if use_recon:
