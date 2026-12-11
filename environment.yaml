@@ -1,4 +1,4 @@
-name: adclip
+name: ramp
 channels:
   - defaults
 dependencies:

@@ -1,4 +1,4 @@
-# adclip/models/patch_feature_mae.py
+# ramp/models/patch_feature_mae.py
 # -*- coding: utf-8 -*-
 """
 Patch-level intermediate feature reconstruction MAE.

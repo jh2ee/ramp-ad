@@ -23,7 +23,7 @@ sys.path.insert(0, "/nasdata4/jh2ee/Multimodal/adclip_project/scripts")
 from train_fusion_baselines import (
     build_model, build_data_components, make_dataset, _collect_probs, all_modality_combos,
 )
-from adclip.models.fusion_backbone import MODALITIES
+from ramp.models.fusion_backbone import MODALITIES
 
 PMK = ["acc", "auc", "bacc", "sen", "spe", "f1"]
 

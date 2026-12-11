@@ -316,7 +316,7 @@ def build_mri_pet_snp_3mt(
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Factory: 3-modality 3MT using the *adclip* encoders
-# (T1/PET = adclip.ImageEncoderBioMedCLIP2D, SNP = adclip.TextEncoderDNABERTLSTM)
+# (T1/PET = ramp.ImageEncoderBioMedCLIP2D, SNP = ramp.TextEncoderDNABERTLSTM)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_adclip_3mt(
@@ -358,9 +358,9 @@ def build_adclip_3mt(
     """
     Build the 3-modality 3MT the user asked for:
 
-        T1  → BiomedCLIP2DEmbedding    (adclip.ImageEncoderBioMedCLIP2D + Linear + MDrop)
+        T1  → BiomedCLIP2DEmbedding    (ramp.ImageEncoderBioMedCLIP2D + Linear + MDrop)
         PET → BiomedCLIP2DEmbedding    (same class, separate ckpt / weights)
-        SNP → SNPBERTLSTMEmbedding     (adclip.TextEncoderDNABERTLSTM + Linear + MDrop)
+        SNP → SNPBERTLSTMEmbedding     (ramp.TextEncoderDNABERTLSTM + Linear + MDrop)
 
     Each modality's ckpt is loaded inside the wrapper (T1/PET SSL trunks,
     SNP LSTM head).  Full fine-tuning is default — nothing is frozen, per the

@@ -46,18 +46,18 @@ from transformers import AutoTokenizer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from adclip.data.csv_dataset import MultiModalCSVDataset
-from adclip.data.transforms import build_monai_transforms
-from adclip.data.collate import build_collate_fn
-from adclip.models.encoders import (
+from ramp.data.csv_dataset import MultiModalCSVDataset
+from ramp.data.transforms import build_monai_transforms
+from ramp.data.collate import build_collate_fn
+from ramp.models.encoders import (
     ImageEncoderViT3D,
     ImageEncoderDistanceLoss3D,
     ImageEncoderBioMedCLIP2D,
     TextEncoderDNABERTLSTM,
 )
-from adclip.models.latent_mae import LatentMAE
-from adclip.models.multimodal import MultiModalStage2Model
-from adclip.utils.lora import (
+from ramp.models.latent_mae import LatentMAE
+from ramp.models.multimodal import MultiModalStage2Model
+from ramp.utils.lora import (
     replace_linear_with_lora,
     apply_lora_to_bert_layers,
     freeze_all_params,

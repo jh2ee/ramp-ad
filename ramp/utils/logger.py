@@ -1,4 +1,4 @@
-# adclip/utils/logger.py
+# ramp/utils/logger.py
 # -*- coding: utf-8 -*-
 
 import os
@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 
 
-def setup_logger(log_dir: str, name: str = "adclip"):
+def setup_logger(log_dir: str, name: str = "ramp"):
     """콘솔 + 파일 로거 구성."""
     os.makedirs(log_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -1,4 +1,4 @@
-# adclip/train/base_trainer.py
+# ramp/train/base_trainer.py
 # -*- coding: utf-8 -*-
 
 from typing import Optional, Dict
@@ -6,7 +6,7 @@ import os
 import torch
 from torch.cuda.amp import autocast, GradScaler
 
-from adclip.utils.io import save_ckpt
+from ramp.utils.io import save_ckpt
 
 class BaseTrainer:
     """

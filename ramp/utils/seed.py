@@ -1,4 +1,4 @@
-# adclip/utils/seed.py
+# ramp/utils/seed.py
 # -*- coding: utf-8 -*-
 
 import os

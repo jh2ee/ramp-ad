@@ -1,4 +1,4 @@
-# adclip/data/collate.py
+# ramp/data/collate.py
 # -*- coding: utf-8 -*-
 
 from typing import List, Dict, Any, Tuple

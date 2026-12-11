@@ -1,4 +1,4 @@
-# adclip/models/encoders.py
+# ramp/models/encoders.py
 # -*- coding: utf-8 -*-
 """
 멀티모달 인코더: 3D-ViT (이미지), BERT base (텍스트).

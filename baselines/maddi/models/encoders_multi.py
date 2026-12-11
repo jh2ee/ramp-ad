@@ -47,7 +47,7 @@ def _load_adclip_encoders(adclip_repo: Optional[str] = None):
     if not os.path.exists(enc_path):
         raise FileNotFoundError(f"Missing {enc_path}")
 
-    spec = importlib.util.spec_from_file_location("adclip.models.encoders", enc_path)
+    spec = importlib.util.spec_from_file_location("ramp.models.encoders", enc_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

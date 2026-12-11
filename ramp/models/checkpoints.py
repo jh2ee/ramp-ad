@@ -1,4 +1,4 @@
-# adclip/models/checkpoints.py
+# ramp/models/checkpoints.py
 # -*- coding: utf-8 -*-
 
 from typing import Optional, Dict

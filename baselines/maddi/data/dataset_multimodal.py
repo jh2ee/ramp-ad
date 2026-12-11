@@ -54,19 +54,19 @@ def _load_adclip_module(subpath: str, name: str, adclip_repo: Optional[str] = No
 
 def load_multimodal_dataset_class(adclip_repo: Optional[str] = None):
     return _load_adclip_module(
-        "data/csv_dataset.py", "adclip.data.csv_dataset", adclip_repo
+        "data/csv_dataset.py", "ramp.data.csv_dataset", adclip_repo
     ).MultiModalCSVDataset
 
 
 def load_transforms_builder(adclip_repo: Optional[str] = None):
     return _load_adclip_module(
-        "data/transforms.py", "adclip.data.transforms", adclip_repo
+        "data/transforms.py", "ramp.data.transforms", adclip_repo
     ).build_monai_transforms
 
 
 def load_collate_builder(adclip_repo: Optional[str] = None):
     return _load_adclip_module(
-        "data/collate.py", "adclip.data.collate", adclip_repo
+        "data/collate.py", "ramp.data.collate", adclip_repo
     ).build_collate_fn
 
 

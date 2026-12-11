@@ -45,7 +45,7 @@ def _default_adclip_repo() -> str:
 
 def _load_adclip_encoders(adclip_repo: Optional[str] = None):
     """
-    Import adclip.models.encoders as a standalone module so we can reuse
+    Import ramp.models.encoders as a standalone module so we can reuse
     `ImageEncoderBioMedCLIP2D` and `TextEncoderDNABERTLSTM` without pulling
     the whole training stack.
     """
@@ -62,7 +62,7 @@ def _load_adclip_encoders(adclip_repo: Optional[str] = None):
     if not os.path.exists(enc_path):
         raise FileNotFoundError(f"Missing {enc_path}")
 
-    spec = importlib.util.spec_from_file_location("adclip.models.encoders", enc_path)
+    spec = importlib.util.spec_from_file_location("ramp.models.encoders", enc_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -127,7 +127,7 @@ class BiomedCLIP2DEmbedding(nn.Module):
             raise ValueError(f"Invalid LoRA target: {target!r}")
 
         # `_load_adclip_encoders` has already made the adclip package importable.
-        from adclip.utils.lora import freeze_all_params, replace_linear_with_lora
+        from ramp.utils.lora import freeze_all_params, replace_linear_with_lora
 
         freeze_all_params(self.backbone)
         blocks = self.backbone.vit.blocks
@@ -240,7 +240,7 @@ class SNPBERTLSTMEmbedding(nn.Module):
         if target not in ("hook", "all"):
             raise ValueError(f"Invalid LoRA target: {target!r}")
 
-        from adclip.utils.lora import apply_lora_to_bert_layers, freeze_all_params
+        from ramp.utils.lora import apply_lora_to_bert_layers, freeze_all_params
 
         # LSTM/projections loaded from the pretrained SNP encoder stay frozen;
         # only DNABERT LoRA A/B matrices are trainable inside the backbone.

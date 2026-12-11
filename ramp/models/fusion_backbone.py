@@ -1,4 +1,4 @@
-# adclip/models/fusion_backbone.py
+# ramp/models/fusion_backbone.py
 # -*- coding: utf-8 -*-
 """
 Multimodal Fusion Backbone

@@ -3,9 +3,9 @@
 
 Full-modality training only (all three of T1, PET, SNP present — matches the
 3MT paper's supervised setting).  Encoders:
-  T1  : adclip.ImageEncoderBioMedCLIP2D  (loads SSL ckpt, full fine-tune)
-  PET : adclip.ImageEncoderBioMedCLIP2D  (loads SSL ckpt, full fine-tune)
-  SNP : adclip.TextEncoderDNABERTLSTM    (loads DNABERT dir + LSTM ckpt)
+  T1  : ramp.ImageEncoderBioMedCLIP2D  (loads SSL ckpt, full fine-tune)
+  PET : ramp.ImageEncoderBioMedCLIP2D  (loads SSL ckpt, full fine-tune)
+  SNP : ramp.TextEncoderDNABERTLSTM    (loads DNABERT dir + LSTM ckpt)
 
 The 3MT pipeline (CMT cascade, MDrop, per-CMT auxiliary CE) is unchanged from
 `models/model_3mt_multi.py::ThreeMTMultiModal`.

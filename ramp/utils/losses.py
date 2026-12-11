@@ -1,4 +1,4 @@
-# adclip/utils/losses.py
+# ramp/utils/losses.py
 # -*- coding: utf-8 -*-
 
 from typing import Dict, Tuple

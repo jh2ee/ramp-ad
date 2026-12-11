@@ -1,4 +1,4 @@
-# adclip/models/cross_modal_mae.py
+# ramp/models/cross_modal_mae.py
 # -*- coding: utf-8 -*-
 """
 Cross-Modal Patch MAE: shared encoder + split decoder.

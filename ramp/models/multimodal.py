@@ -1,4 +1,4 @@
-# adclip/models/multimodal.py
+# ramp/models/multimodal.py
 # -*- coding: utf-8 -*-
 
 from typing import List, Dict, Optional

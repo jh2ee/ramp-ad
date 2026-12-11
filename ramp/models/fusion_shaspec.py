@@ -1,4 +1,4 @@
-# adclip/models/fusion_shaspec.py
+# ramp/models/fusion_shaspec.py
 # -*- coding: utf-8 -*-
 """
 ShaSpec fusion head (classification)

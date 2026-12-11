@@ -144,7 +144,7 @@ class MADDiMultiModal(nn.Module):
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Factory: 3-modality MADDi using the adclip encoders
-# (T1/PET = adclip.ImageEncoderBioMedCLIP2D, SNP = adclip.TextEncoderDNABERTLSTM)
+# (T1/PET = ramp.ImageEncoderBioMedCLIP2D, SNP = ramp.TextEncoderDNABERTLSTM)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_adclip_maddi(
@@ -180,9 +180,9 @@ def build_adclip_maddi(
     """
     Build the adclip-encoder MADDi:
 
-        T1  → BiomedCLIP2DEmbedding    (adclip.ImageEncoderBioMedCLIP2D + Linear)
+        T1  → BiomedCLIP2DEmbedding    (ramp.ImageEncoderBioMedCLIP2D + Linear)
         PET → BiomedCLIP2DEmbedding    (same class, separate ckpt / weights)
-        SNP → SNPBERTLSTMEmbedding     (adclip.TextEncoderDNABERTLSTM + Linear)
+        SNP → SNPBERTLSTMEmbedding     (ramp.TextEncoderDNABERTLSTM + Linear)
 
     All three trunks fully fine-tune by default (matches 3MT's train_multi.py).
     Fusion:   MADDi's SA+BA.

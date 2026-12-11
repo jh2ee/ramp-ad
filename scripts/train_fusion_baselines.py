@@ -43,15 +43,15 @@ from sklearn.metrics import (
 
 from transformers import AutoTokenizer
 
-from adclip.utils.seed import seed_everything
-from adclip.utils.logger import setup_logger
-from adclip.data.csv_dataset import MultiModalCSVDataset
-from adclip.data.transforms import build_monai_transforms
-from adclip.data.collate import build_collate_fn
-from adclip.models.fusion_backbone import build_backbone, MODALITIES, NUM_MODALITIES
-from adclip.models.fusion_mmformer import MMFormerClassifier
-from adclip.models.fusion_shaspec import ShaSpecClassifier
-from adclip.models.fusion_flexmoe import FlexMoEClassifier
+from ramp.utils.seed import seed_everything
+from ramp.utils.logger import setup_logger
+from ramp.data.csv_dataset import MultiModalCSVDataset
+from ramp.data.transforms import build_monai_transforms
+from ramp.data.collate import build_collate_fn
+from ramp.models.fusion_backbone import build_backbone, MODALITIES, NUM_MODALITIES
+from ramp.models.fusion_mmformer import MMFormerClassifier
+from ramp.models.fusion_shaspec import ShaSpecClassifier
+from ramp.models.fusion_flexmoe import FlexMoEClassifier
 
 
 # ═══════════════════════════════════════════════════════════════════

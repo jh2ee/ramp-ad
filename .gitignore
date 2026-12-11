@@ -35,19 +35,19 @@ scripts/*
 !scripts/train_fusion_baselines.py
 !scripts/posthoc_fusion_baselines.py
 
-# --- adclip/: experimental / unused modules (kept on disk, out of repo) ---
+# --- ramp/: experimental / unused modules (kept on disk, out of repo) ---
 #     (fusion backbone + the 3 comparison baselines ARE tracked; fusion_mae/heads are not)
-adclip/models/fusion_*.py
-!adclip/models/fusion_backbone.py
-!adclip/models/fusion_mmformer.py
-!adclip/models/fusion_shaspec.py
-!adclip/models/fusion_flexmoe.py
-adclip/models/disentangle_*.py
-adclip/models/multimodal_disentangle.py
-adclip/models/pretrain_stage1.py
-adclip/models/*.bak
-adclip/train/stage1_trainer.py
-adclip/train/stage2_patchmae_trainer.py
+ramp/models/fusion_*.py
+!ramp/models/fusion_backbone.py
+!ramp/models/fusion_mmformer.py
+!ramp/models/fusion_shaspec.py
+!ramp/models/fusion_flexmoe.py
+ramp/models/disentangle_*.py
+ramp/models/multimodal_disentangle.py
+ramp/models/pretrain_stage1.py
+ramp/models/*.bak
+ramp/train/stage1_trainer.py
+ramp/train/stage2_patchmae_trainer.py
 
 # --- Python ---
 __pycache__/

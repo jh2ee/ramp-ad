@@ -1,4 +1,4 @@
-# ADCLIP: Robust Multimodal Self-Supervised Learning for Alzheimer's Disease Diagnosis under Incomplete Modality Availability
+# RAMP: Robust Alignment and Masked Latent Prediction for Multimodal Alzheimer's Diagnosis under Incomplete Modality Availability
 
 A framework that integrates **T1 MRI, amyloid PET, and SNP (genomics)** for Alzheimer's disease analysis and stays robust when modalities are missing at inference time.
 
@@ -8,7 +8,7 @@ Two downstream tasks:
 - **AD / CN** — Alzheimer's dementia vs. cognitively normal
 - **pMCI / sMCI** — progressive vs. stable mild cognitive impairment (MCI-to-AD conversion within 36 months)
 
-> This repository accompanies the M.S. thesis *"Robust Multimodal Self-Supervised Learning for Alzheimer's Disease Diagnosis under Incomplete Modality Availability"* (Hanyang University). It contains the ADCLIP framework plus the comparison baselines used in the study.
+> This repository accompanies the M.S. thesis *"Robust Multimodal Self-Supervised Learning for Alzheimer's Disease Diagnosis under Incomplete Modality Availability"* (Hanyang University). It contains the RAMP framework plus the comparison baselines used in the study.
 
 ---
 
@@ -65,7 +65,7 @@ See [Data Format](#data-format) for the CSV / SNP `.pt` layout expected by the c
 
 ```bash
 conda env create -f environment.yaml
-conda activate adclip
+conda activate ramp
 pip install -e .
 ```
 
@@ -222,7 +222,7 @@ Missing-modality / multimodal-fusion methods re-implemented or adapted for compa
 
 ### In-project fusion baselines
 
-mmFormer, ShaSpec, and Flex-MoE are built on the **same pretrained encoders** as ADCLIP via [`scripts/train_fusion_baselines.py`](scripts/train_fusion_baselines.py):
+mmFormer, ShaSpec, and Flex-MoE are built on the **same pretrained encoders** as RAMP via [`scripts/train_fusion_baselines.py`](scripts/train_fusion_baselines.py):
 
 ```bash
 python scripts/train_fusion_baselines.py --method {mmformer,shaspec,flexmoe} \
@@ -275,7 +275,7 @@ python baselines/maddi/train_multi.py --csv ...
 
 **Missing-modality robustness** — mean test AUC across five incomplete input combinations simulated at inference:
 
-| Task | Supervised baseline | ADCLIP |
+| Task | Supervised baseline | RAMP |
 |------|---------------------|--------|
 | AD / CN | 0.8263 | **0.9038** |
 | pMCI / sMCI | 0.7491 | **0.7995** |

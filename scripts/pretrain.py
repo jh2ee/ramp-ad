@@ -49,29 +49,29 @@ from sklearn.linear_model import LogisticRegression
 
 from transformers import AutoTokenizer
 
-from adclip.utils.seed import seed_everything
-from adclip.utils.logger import setup_logger
-from adclip.data.csv_dataset import MultiModalCSVDataset
-from adclip.data.transforms import build_monai_transforms
-from adclip.data.collate import build_collate_fn
+from ramp.utils.seed import seed_everything
+from ramp.utils.logger import setup_logger
+from ramp.data.csv_dataset import MultiModalCSVDataset
+from ramp.data.transforms import build_monai_transforms
+from ramp.data.collate import build_collate_fn
 
-from adclip.models.encoders import (
+from ramp.models.encoders import (
     ImageEncoderViT3D,
     ImageEncoderDistanceLoss3D,
     ImageEncoderBioMedCLIP2D,
     ImageEncoderDINOv2_2D,
     TextEncoderDNABERTLSTM,
 )
-from adclip.models.latent_mae import LatentMAE
-from adclip.models.multimodal import MultiModalStage2Model
-from adclip.models.checkpoints import load_pretrained
-from adclip.utils.lora import (
+from ramp.models.latent_mae import LatentMAE
+from ramp.models.multimodal import MultiModalStage2Model
+from ramp.models.checkpoints import load_pretrained
+from ramp.utils.lora import (
     replace_linear_with_lora,
     apply_lora_to_bert_layers,
     freeze_all_params,
 )
-from adclip.train.stage2_trainer import Stage2Trainer, dimwise_recon_loss
-from adclip.utils.losses import asymmetric_info_nce_loss, modality_identity_supcon_loss
+from ramp.train.stage2_trainer import Stage2Trainer, dimwise_recon_loss
+from ramp.utils.losses import asymmetric_info_nce_loss, modality_identity_supcon_loss
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -831,7 +831,7 @@ def main():
     cross_modal_mae = None
     if not args.no_recon:
         if args.recon_branch == "raw":
-            from adclip.models.raw_pixel_mae import RawPixelMAE
+            from ramp.models.raw_pixel_mae import RawPixelMAE
             def _get_2d_ps(enc):
                 if hasattr(enc, 'vit') and hasattr(enc.vit, 'patch_embed'):
                     ps = enc.vit.patch_embed.patch_size
@@ -845,7 +845,7 @@ def main():
             )
             logger.info("RawPixelMAE 생성 (raw pixel reconstruction)")
         elif args.mae_type == "crossmodal":
-            from adclip.models.cross_modal_mae import CrossModalPatchMAE
+            from ramp.models.cross_modal_mae import CrossModalPatchMAE
             num_mod = 2 if args.no_snp else 3
             cross_modal_mae = CrossModalPatchMAE(
                 dim=args.embed_dim,
@@ -1197,7 +1197,7 @@ def main():
                 # ── Reconstruction loss ──
                 if use_recon:
                     if recon_branch == "raw":
-                        from adclip.train.stage2_trainer import patch_feature_recon_loss
+                        from ramp.train.stage2_trainer import patch_feature_recon_loss
                         r_t1 = patch_feature_recon_loss(mae_output["t1_pred"], mae_output["t1_target"], t1_loss)
                         r_pet = patch_feature_recon_loss(mae_output["pet_pred"], mae_output["pet_target"], pet_loss)
                         r_loss = 0.5 * (r_t1 + r_pet)

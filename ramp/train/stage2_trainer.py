@@ -1,4 +1,4 @@
-# adclip/train/stage2_trainer.py
+# ramp/train/stage2_trainer.py
 # -*- coding: utf-8 -*-
 
 import os
@@ -7,8 +7,8 @@ import numpy as np
 import torch
 from torch.cuda.amp import autocast
 
-from adclip.train.base_trainer import BaseTrainer
-from adclip.utils.losses import masked_info_nce_loss, asymmetric_info_nce_loss
+from ramp.train.base_trainer import BaseTrainer
+from ramp.utils.losses import masked_info_nce_loss, asymmetric_info_nce_loss
 
 
 def dimwise_recon_loss(pred: torch.Tensor, target: torch.Tensor, loss_mask: torch.Tensor):
@@ -704,7 +704,7 @@ class Stage2Trainer(BaseTrainer):
         sample_idx: int,
         mod_key: str,
     ):
-        from adclip.models.raw_pixel_mae import RawPixelMAE
+        from ramp.models.raw_pixel_mae import RawPixelMAE
 
         if mod_key not in ("t1", "pet"):
             raise ValueError(f"Unsupported modality for raw recon panel: {mod_key}")

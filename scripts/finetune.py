@@ -42,24 +42,24 @@ from sklearn.metrics import accuracy_score, roc_auc_score, f1_score, confusion_m
 
 from transformers import AutoTokenizer
 
-from adclip.utils.seed import seed_everything
-from adclip.utils.logger import setup_logger
-from adclip.data.csv_dataset import MultiModalCSVDataset
-from adclip.data.transforms import build_monai_transforms
-from adclip.data.collate import build_collate_fn
+from ramp.utils.seed import seed_everything
+from ramp.utils.logger import setup_logger
+from ramp.data.csv_dataset import MultiModalCSVDataset
+from ramp.data.transforms import build_monai_transforms
+from ramp.data.collate import build_collate_fn
 
-from adclip.models.encoders import (
+from ramp.models.encoders import (
     ImageEncoderViT3D,
     ImageEncoderDistanceLoss3D,
     ImageEncoderBioMedCLIP2D,
     ImageEncoderDINOv2_2D,
     TextEncoderDNABERTLSTM,
 )
-from adclip.models.latent_mae import LatentMAE
-from adclip.models.cross_modal_mae import CrossModalPatchMAE
-from adclip.models.multimodal import MultiModalStage2Model
-from adclip.models.heads import VarLenTransformerClassifier
-from adclip.utils.lora import (
+from ramp.models.latent_mae import LatentMAE
+from ramp.models.cross_modal_mae import CrossModalPatchMAE
+from ramp.models.multimodal import MultiModalStage2Model
+from ramp.models.heads import VarLenTransformerClassifier
+from ramp.utils.lora import (
     LoRALinear,
     replace_linear_with_lora,
     apply_lora_to_bert_layers,

@@ -1,4 +1,4 @@
-# adclip/data/csv_dataset.py
+# ramp/data/csv_dataset.py
 # -*- coding: utf-8 -*-
 
 from typing import Dict, Any, List, Optional

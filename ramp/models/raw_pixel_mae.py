@@ -1,4 +1,4 @@
-# adclip/models/raw_pixel_mae.py
+# ramp/models/raw_pixel_mae.py
 # -*- coding: utf-8 -*-
 """
 Raw pixel patch reconstruction MAE.

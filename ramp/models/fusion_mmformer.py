@@ -1,4 +1,4 @@
-# adclip/models/fusion_mmformer.py
+# ramp/models/fusion_mmformer.py
 # -*- coding: utf-8 -*-
 """
 mmFormer fusion head — 원문 충실 이식 (encoder 제외, fusion 모듈 파라미터 동일)

@@ -1,4 +1,4 @@
-# adclip/models/latent_mae.py
+# ramp/models/latent_mae.py
 # -*- coding: utf-8 -*-
 
 from typing import Optional

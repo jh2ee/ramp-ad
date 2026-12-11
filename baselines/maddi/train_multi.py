@@ -6,9 +6,9 @@ end-to-end.  This script keeps the fusion faithful but swaps the encoders for
 our shared pretrained trunks — the same ones used by `3MT.train_multi.py`.
 
 Encoders (all fully fine-tuned, matching 3MT):
-    T1  : adclip.ImageEncoderBioMedCLIP2D  (loads SSL ckpt)
-    PET : adclip.ImageEncoderBioMedCLIP2D  (loads SSL ckpt)
-    SNP : adclip.TextEncoderDNABERTLSTM    (loads DNABERT dir + LSTM ckpt)
+    T1  : ramp.ImageEncoderBioMedCLIP2D  (loads SSL ckpt)
+    PET : ramp.ImageEncoderBioMedCLIP2D  (loads SSL ckpt)
+    SNP : ramp.TextEncoderDNABERTLSTM    (loads DNABERT dir + LSTM ckpt)
 
 Full-modality training only (T1 + PET + SNP all present).
 

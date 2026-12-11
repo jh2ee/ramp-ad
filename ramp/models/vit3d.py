@@ -1,4 +1,4 @@
-# adclip/models/vit3d.py
+# ramp/models/vit3d.py
 # -*- coding: utf-8 -*-
 
 from typing import List, Optional, Tuple

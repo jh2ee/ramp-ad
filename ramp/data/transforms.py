@@ -1,4 +1,4 @@
-# adclip/data/transforms.py
+# ramp/data/transforms.py
 # -*- coding: utf-8 -*-
 
 from typing import Tuple

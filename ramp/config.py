@@ -1,4 +1,4 @@
-# adclip/config.py
+# ramp/config.py
 # -*- coding: utf-8 -*-
 
 from dataclasses import dataclass

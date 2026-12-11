@@ -1,4 +1,4 @@
-# adclip/models/heads.py
+# ramp/models/heads.py
 # -*- coding: utf-8 -*-
 
 import torch

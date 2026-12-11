@@ -1,4 +1,4 @@
-# adclip/utils/lora.py
+# ramp/utils/lora.py
 # -*- coding: utf-8 -*-
 
 import torch.nn as nn
