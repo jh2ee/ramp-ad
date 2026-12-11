@@ -500,7 +500,7 @@ def parse_args():
                    help="PET encoder pretrained ckpt (used when stage2-ckpt is unset)")
     g.add_argument("--snp-lstm-ckpt", type=str, default=None,
                    help="LSTM pretrained ckpt (used when stage2-ckpt is unset)")
-    g.add_argument("--hook-layers", type=int, nargs="+", default=[6, 9, 12],
+    g.add_argument("--hook-layers", type=int, nargs="+", default=[12],
                    help="hook layer indices, same as Stage2")
     g.add_argument("--embed-dim", type=int, default=768,
                    help="Encoder output embedding dimension (same as Stage2)")
@@ -568,7 +568,7 @@ def parse_args():
     g.add_argument("--lora-r",       type=int,   default=32)
     g.add_argument("--lora-alpha",   type=int,   default=64)
     g.add_argument("--lora-dropout", type=float, default=0.0)
-    g.add_argument("--lora-target",  type=str,   default="hook", choices=["hook", "all"],
+    g.add_argument("--lora-target",  type=str,   default="all", choices=["hook", "all"],
                    help="Set the same as Stage2. 'hook'=hook-layers only, 'all'=all blocks")
     g.add_argument("--freeze-encoder", type=str, nargs="+", default=[],
                    choices=["t1", "pet", "snp"],

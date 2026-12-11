@@ -311,7 +311,7 @@ def parse_args():
     # [4] Model / SSL
     # ================================================================
     g = p.add_argument_group("Model / SSL")
-    g.add_argument("--hook-layers", type=int, nargs="+", default=[6, 9, 12])
+    g.add_argument("--hook-layers", type=int, nargs="+", default=[12])
     g.add_argument("--temperature", type=float, default=0.15)
     g.add_argument("--proj-dim", type=int, default=256)
     g.add_argument("--embed-dim", type=int, default=768,
@@ -354,11 +354,11 @@ def parse_args():
     g.add_argument("--lora-r", type=int, default=32)
     g.add_argument("--lora-alpha", type=int, default=64)
     g.add_argument("--lora-dropout", type=float, default=0.1)
-    g.add_argument("--lora-target", type=str, default="hook", choices=["hook", "all"],
+    g.add_argument("--lora-target", type=str, default="all", choices=["hook", "all"],
                    help="LoRA insertion scope: 'hook'=hook-layers only, 'all'=all blocks")
     g.add_argument("--freeze-encoder", type=str, nargs="+", default=[],
                    choices=["t1", "pet", "snp"])
-    g.add_argument("--contrastive-weights", type=float, nargs="+", default=[1.0, 2.0, 4.0])
+    g.add_argument("--contrastive-weights", type=float, nargs="+", default=[1.0])
     g.add_argument("--recon-weight", type=float, default=1.0)
     g.add_argument("--no-recon", action="store_true",
                    help="Do not build LatentMAE; use only contrastive + SupCon")

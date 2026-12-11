@@ -86,15 +86,14 @@ CUDA_VISIBLE_DEVICES=0 python scripts/pretrain.py \
   --t1-encoder biomedclip2d --t1-ckpt /path/to/t1_pretrained.pth --t1-img-size 128 128 128 \
   --pet-encoder biomedclip2d --pet-ckpt /path/to/pet_pretrained.pth --pet-img-size 128 128 128 \
   --freeze-encoder snp \
-  --hook-layers 6 9 12 \
-  --lora-target hook --lora-r 32 --lora-alpha 64 \
+  --lora-r 32 --lora-alpha 64 \
   --warmup-epochs 30 --synth-missing-warmup-epochs 50 \
   --epochs 300 --lr 3e-4 --batch-size 20 \
   --grad-ckp --patience 100 \
   --out-dir result/stage2/experiment_name
 ```
 
-The **method defaults are the paper "ours" config**: `--mae-type crossmodal`, `--recon-branch patch` (latent prediction), `--detach-recon-target` ON, `--mae-dec-pos-embed` ON, `--contrastive-weights 1.0 2.0 4.0`, `--temperature 0.15`, `--loss-weighting kendall`. Pass the corresponding ablation flags to change them. Validation is monitored with a linear probe (LogisticRegression).
+The **method defaults are the "ours" config**: `--mae-type crossmodal`, `--recon-branch patch` (latent prediction), `--detach-recon-target` ON, `--mae-dec-pos-embed` ON, `--temperature 0.15`, `--loss-weighting kendall`. Pass the corresponding ablation flags to change them. Validation is monitored with a linear probe (LogisticRegression).
 
 ### Pretraining options
 
@@ -127,7 +126,6 @@ Contrastive alignment is **MRI–PET only** (the paper config; SNP is used as ge
 
 | Option | Description |
 |--------|-------------|
-| `--contrastive-weights` | Per-hook-layer InfoNCE weights (default `1.0 2.0 4.0`) |
 | `--temperature` | InfoNCE temperature (default `0.15`) |
 | `--loss-weighting {kendall,fixed,softplus}` | How contrastive and prediction losses are combined (default `kendall`) |
 
@@ -157,7 +155,7 @@ SNP is always encoded by DNABERT + BiLSTM; `--snp-dnabert-dir` / `--snp-lstm-ckp
 #### LoRA / MAE size
 
 ```bash
---lora-target {hook,all} --lora-r 32 --lora-alpha 64   # parameter-efficient adaptation
+--lora-r 32 --lora-alpha 64                            # parameter-efficient adaptation
 --mae-enc-depth 4 --mae-dec-depth 2 --mae-heads 8 --embed-dim 768
 ```
 
@@ -174,7 +172,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune.py \
   --snp-dnabert-config /path/to/bert-config-4/config.json \
   --t1-encoder biomedclip2d --pet-encoder biomedclip2d \
   --t1-img-size 128 128 128 --pet-img-size 128 128 128 \
-  --hook-layers 6 9 12 --lora-r 32 --lora-alpha 64 --freeze-encoder snp \
+  --lora-r 32 --lora-alpha 64 --freeze-encoder snp \
   --mlp-hidden-dim 256 \
   --epochs 100 --lr 1e-3 --patience 20 \
   --out-dir result/adnc/experiment/fold0
@@ -182,7 +180,7 @@ CUDA_VISIBLE_DEVICES=0 python scripts/finetune.py \
 
 Fusion/adaptation defaults are the paper "ours" config: `--classifier-mode cls_mean`, `--cls-pool learnable`, `--unfreeze enc_lora`, `--mae-type crossmodal`, `--mae-dec-pos-embed` ON. These must stay consistent with the pretraining checkpoint.
 
-> **Reproduce the Stage 1 architecture exactly**: `--t1-encoder`, `--pet-encoder`, `--hook-layers`, `--lora-r/alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-type`, `--mae-enc-depth/--mae-dec-depth`, `--shared-decoder`, `--no-snp`, etc. must match the pretraining run for the checkpoint to load.
+> **Reproduce the Stage 1 architecture exactly**: `--t1-encoder`, `--pet-encoder`, `--lora-r/alpha`, `--freeze-encoder`, `--embed-dim`, `--mae-type`, `--mae-enc-depth/--mae-dec-depth`, `--shared-decoder`, `--no-snp`, etc. must match the pretraining run for the checkpoint to load.
 
 ### Options
 
